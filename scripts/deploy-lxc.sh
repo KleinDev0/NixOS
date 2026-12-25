@@ -174,8 +174,13 @@ preflight() {
 
 # deploy_one <hostname>: create, start, push secrets, rebuild, join.
 deploy_one() {
-  local host=$1 vmid
+  local host=$1 vmid existing
   load_conf "$host"
+  # Check again right before creating: the menu's check may be minutes old
+  # (earlier hosts in this run, or another session may have created it since).
+  ct_index_refresh
+  existing=$(find_vmid "$host")
+  [[ -z $existing ]] || die "$host now exists as CT $existing on ${CT_NODE[$existing]}. Not creating a duplicate. Re-run to deploy the rest"
   vmid=$(pvesh get /cluster/nextid)
   create_container "$vmid" "$host"
   log "$host: starting $vmid"
