@@ -2,7 +2,11 @@
 #
 # Pinned (manual updates only): immich (server + machine learning).
 # PostgreSQL and Redis follow the auto-updated base, and the PostgreSQL major
-# version is fixed by system.stateVersion.
+# version is fixed by system.stateVersion. The database stays on the
+# container's own disk; only media lives on the NAS.
+#
+# NAS: dataset data/immich -> /mnt/nas/immich -> /var/lib/immich (read-write).
+# On the NAS the dataset must be owned by 102001:102001 (uid 2001 + 100000), mode 0700.
 { config, ... }:
 {
   services.immich = {
@@ -10,9 +14,17 @@
     package = config.site.pinnedPkgs.immich.immich;
     host = "0.0.0.0"; # The firewall limits access to tailscale0.
     port = 2283;
-    # Put photos on a Proxmox bind mount (mpX) here, not on the rootfs.
-    mediaLocation = "/var/lib/immich";
+    mediaLocation = "/var/lib/immich"; # the NAS bind mount (container.conf MP0)
     machine-learning.enable = true;
+  };
+
+  # Fixed IDs so the owner on the NAS never changes (see modules/nas.nix).
+  users.users.immich.uid = 2001;
+  users.groups.immich.gid = 2001;
+
+  site.nas.immich = {
+    path = config.services.immich.mediaLocation;
+    units = [ "immich-server" ];
   };
 
   networking.firewall.interfaces.tailscale0.allowedTCPPorts = [ config.services.immich.port ];

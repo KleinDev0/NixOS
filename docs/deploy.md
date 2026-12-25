@@ -1,15 +1,19 @@
 # Deploying NixOS LXC containers on Proxmox
 
-One command per container:
+One command, from any node in the cluster:
 
 ```sh
-./scripts/deploy-lxc.sh <hostname>
+./scripts/deploy-lxc.sh            # menu: pick from the hosts not yet deployed
+./scripts/deploy-lxc.sh immich     # or name them
 ```
 
-It prompts (hidden) for a Proton Pass access token and renders that host's
-secrets. Only after that succeeds does it create the container, push the secrets
-in, and switch it to `nixosConfigurations.<hostname>`. A bad token or a wrong
-reference stops it before anything is created.
+It lists every host in the repo with its status **across the whole cluster**.
+Hosts that already exist (even if migrated to another node) can't be picked, so
+nothing is deployed twice. For the chosen hosts it checks everything that doesn't
+need a secret (template, NAS mounts), then asks once (hidden) for a Proton Pass
+token and renders all their secrets. Only after that succeeds does it create the
+containers, push the secrets in, and switch each to `nixosConfigurations.<hostname>`.
+A bad token or a wrong reference stops it before anything is created.
 
 Secret inventory: [SECRETS.md](../SECRETS.md).
 
@@ -23,7 +27,9 @@ Secret inventory: [SECRETS.md](../SECRETS.md).
   added this in 8.1, as far as I know. On older versions, add `/dev/net/tun` by hand
   with `lxc.cgroup2.devices.allow` / `lxc.mount.entry`.
 - `/dev/net/tun` exists on the host (Tailscale needs it in every container).
-- `git`, `curl` and `jq` installed (`apt install git curl jq`).
+- `git`, `curl`, `jq` and `nfs-common` installed (`apt install git curl jq nfs-common`).
+- In a cluster: the standard root SSH between nodes (Proxmox sets it up), which the
+  scripts use to reach containers on other nodes.
 
 ### Install pass-cli on the Proxmox host
 
@@ -145,27 +151,96 @@ ever goes private, the script detects it and instead tars this checkout
 No GitHub credential ever goes into a container. Note: nightly auto-upgrade
 pulls `site.flakeUrl` from GitHub, so it would stop working on a private repo.
 
+Clone it on any one node. The scripts work cluster-wide from there.
+
+### NAS storage (TrueNAS)
+
+App data lives on the NAS, one dataset per app under a parent dataset called
+`data`. Each dataset is mounted on **every** Proxmox node at `/mnt/nas/<app>`
+and bind-mounted into its container. Nothing appears in the Proxmox storage menu.
+
+| App | NAS dataset | Node mount | In the container | Owner on the NAS |
+|---|---|---|---|---|
+| Immich | `<pool>/data/immich` | `/mnt/nas/immich` | `/var/lib/immich` (read-write) | `102001:102001`, mode `0700` |
+| Navidrome | `<pool>/data/navidrome` (music library) | `/mnt/nas/navidrome` | `/srv/music` (read-only) | readable by `102002` |
+
+Why 102001: the containers are unprivileged, so a uid N inside is uid 100000+N
+outside. Immich runs as uid 2001 and Navidrome as 2002, pinned in Nix so they
+never change.
+
+**On TrueNAS, once per app:**
+
+1. Create the child dataset under `data` with the **Generic** preset (not SMB:
+   that makes names case-insensitive and uses Windows-style permissions).
+2. Set its owner as in the table above (numeric IDs; TrueNAS doesn't need users
+   with those names). Or set the NFS share's **Mapall User/Group** to those IDs.
+3. Add an **NFS share** for that dataset. Allow every Proxmox node's address.
+   Keep numeric IDs (NFSv3, or NFSv4 without ID mapping).
+4. Create the marker file at the dataset's root: `touch .nas` (e.g. from the
+   TrueNAS shell: `touch /mnt/<pool>/data/immich/.nas`). Apps refuse to start
+   without it, so an unmounted (empty) folder is never mistaken for your data.
+
+**On Proxmox, once for the whole cluster:**
+
+```sh
+cat > /etc/nas.conf <<'EOF'
+NAS_SERVER=<NAS LAN address or local DNS name>
+NAS_EXPORT_BASE=/mnt/<pool>/data
+# NFS_OPTIONS=nfsvers=4,hard,noatime     (default)
+EOF
+./scripts/setup-nas.sh          # installs and mounts on every online node, then reports
+./scripts/setup-nas.sh --check  # report only
+```
+
+`/etc/nas.conf` stays on that node and out of the repo. The list of datasets
+comes from the repo (every `/mnt/nas/<app>` in `hosts/*/container.conf`). The
+mounts are systemd units ordered before Proxmox starts guests at boot.
+Re-run the script after adding an app or a node. It's safe to repeat.
+
+Use the NAS's **LAN** address, not MagicDNS. Headscale runs in this cluster, so
+storage over the tailnet would make every NAS mount depend on Headscale (and on
+boot order), and add encryption overhead on a link that never leaves your LAN.
+
+**Moving your existing data in:** deploy first, then stop the app
+(`systemctl stop immich-server` in the container), copy the data into the dataset
+on the NAS with the owner above, and start it again. Immich's database is on the
+container's own disk, not the NAS, so restore its database dump inside the container.
+
 ## 2. Deploying a container
 
 ```sh
 cd /root/nixos-configs && git pull
-./scripts/deploy-lxc.sh immich
+./scripts/deploy-lxc.sh
+```
+
+```
+  Deployable hosts (status across the whole cluster):
+
+     -   headscale      deployed: CT 100 on pve2 (running)
+     1)  immich         not deployed
+     2)  music          not deployed
+
+  Deploy which? Numbers (e.g. 1 3), 'a' = all not deployed, Enter = cancel:
 ```
 
 The script:
 
-1. checks that the host exists in the repo, that no container already has that
-   name, and that the template is there
-2. prompts for the token, logs in to pass-cli (session in `/dev/shm`) and renders
-   `secrets/<host>/*.env.tmpl`. It checks that every reference resolved to a non-empty value.
-3. `pct create` with the next free ID, `--ostype unmanaged --unprivileged 1
-   --features nesting=1`, sized from `hosts/<host>/container.conf`
-4. starts the container and waits until DNS works inside it
+1. lists every host and its status across the cluster (`pvesh /cluster/resources`).
+   Deployed hosts can't be selected. Named hosts that already exist are skipped.
+2. checks the template and that each host's NAS mounts are mounted **with their
+   `.nas` marker** on this node, before asking for anything
+3. asks once for the token, logs in to pass-cli (session in `/dev/shm`) and renders
+   every selected host's `secrets/<host>/*.env.tmpl`. It checks that every
+   reference resolved to a non-empty value.
+4. per host (headscale first): `pct create` on this node with the next free ID,
+   `--ostype unmanaged --unprivileged 1 --features nesting=1`, sized from
+   `hosts/<host>/container.conf`; starts it and waits until DNS works inside
 5. pushes each secret to `/var/lib/secrets/<service>.env` (0600, root)
 6. runs `nixos-rebuild switch --flake …#<host>` inside the container
 7. joins the tailnet with a freshly minted single-use key (see [Tailnet join](#tailnet-join))
 
-Hosts with no secret templates (e.g. `immich`) skip the token prompt entirely.
+Hosts with no secret templates (e.g. `immich`) need no token. If none of the
+selected hosts have secret templates, there's no prompt at all.
 If the rebuild fails, the container is left running for inspection. The script
 prints the `pct enter` / `pct destroy` commands. A failed tailnet join only warns,
 because the container works without it. Fix it later with `join-tailnet.sh`.
@@ -176,7 +251,7 @@ Headscale pre-auth keys are single-use and short-lived, and any stored key would
 have expired by the next deploy. So **no Tailscale key is stored anywhere**: not in
 Proton Pass, not in the repo. At join time the script:
 
-1. mints a key on the `headscale` container on this Proxmox host:
+1. mints a key on the `headscale` container, on whichever node it runs:
    `headscale preauthkeys create --tags tag:services --expiration 10m`
    (single-use, because `--reusable` is never passed). The tag puts every server in
    the `tag:services` group, and a tagged key needs no `--user`.
@@ -189,7 +264,7 @@ Proton Pass, not in the repo. At join time the script:
    and control server in `/var/lib/tailscale`, so it never needs a key or the URL
    again unless it's removed from Headscale.
 
-If minting isn't possible (no `headscale` container on this host, or it's not
+If minting isn't possible (no `headscale` container in the cluster, or it's not
 running), the script asks for the Headscale URL. It then prints the exact
 `headscale preauthkeys create …` command to run and asks for the key at a hidden
 prompt. Press Enter at either prompt to skip.
@@ -209,10 +284,8 @@ they work as-is.
 inside the container, so NixOS runs DHCP on `eth0` (`modules/lxc.nix`). For a
 stable address, set `HWADDR` in `container.conf` and add a DHCP reservation.
 
-**Bind mounts** (`MP0=` in `container.conf`): in an unprivileged container,
-container uid N is host uid 100000+N. Look up the service's uid inside the
-container (`id immich`) and `chown -R 100000+N` the host directory. Or mount
-read-only when the service only reads (the music library).
+**Bind mounts** (`MP0=` in `container.conf`): see [NAS storage](#nas-storage-truenas).
+NAS mounts always carry `shared=1` so the container can be migrated.
 
 ### First rollout order
 
@@ -224,6 +297,30 @@ read-only when the service only reads (the music library).
    (This is done in the UI on purpose: declaring it in Nix would put the domain in the repo.)
 3. `./scripts/join-tailnet.sh headscale` (joins Headscale's own Tailscale client).
 4. Deploy `immich` and `music`. They join automatically with keys minted on `headscale`.
+
+### Moving a container to another node
+
+Use Proxmox's own migration. Nothing in this repo needs re-running:
+
+```sh
+pct migrate <vmid> <target-node> --restart     # or Migrate in the UI
+```
+
+- **Restart migration, not live:** containers can't be live-migrated, so expect
+  a short stop and start. The root disk is copied if it's on local storage.
+- **NAS mounts:** they're marked `shared=1`, which tells Proxmox the path exists
+  on every node, so it allows the migration. `setup-nas.sh` makes that true by
+  mounting every NAS dataset on every node.
+- **Travels with the container:** the Tailscale identity, `/var/lib/secrets`, the
+  MAC address (so a DHCP reservation still matches), and the uid mapping (the same
+  on every node). The container stays on the tailnet under the same name.
+- **The scripts follow it:** `deploy-lxc.sh` shows it as deployed on its new node
+  and won't deploy it again, and `rotate-secrets.sh` / `join-tailnet.sh` find it
+  wherever it is. They run commands over the cluster's own root SSH between nodes.
+- **The target node needs:** the same bridge (`vmbr0`, or `BRIDGE` in `container.conf`)
+  and `/dev/net/tun`. Both are standard.
+- **HA** (automatic restart on another node after a failure) additionally needs
+  the root disk on shared storage (e.g. Ceph). With `local-lvm`, migrate by hand.
 
 ## 3. Rotating a secret
 
@@ -250,6 +347,12 @@ minted per join (`join-tailnet.sh`).
 - [ ] Add `<name> = { };` to `hosts` in `flake.nix`.
 - [ ] Open service ports only on `tailscale0`: `networking.firewall.interfaces.tailscale0.allowedTCPPorts`.
 - [ ] `hosts/<name>/container.conf` with sizing (keys: `scripts/lib/common.sh`).
+- [ ] If it keeps data on the NAS:
+  - [ ] `MP0=/mnt/nas/<app>,mp=<path>,shared=1` (add `ro=1` if it only reads)
+  - [ ] pin the service's uid/gid in `default.nix` (next free: 2003)
+  - [ ] `site.nas.<app> = { path = ...; units = [ ... ]; };` (the marker guard)
+  - [ ] on TrueNAS: child dataset under `data`, owner `100000+uid`, NFS share, `touch .nas`
+  - [ ] `./scripts/setup-nas.sh` after pushing (mounts it on every node)
 - [ ] Tailscale needs nothing: the deploy mints a single-use key and joins automatically.
 - [ ] If the service has secrets: `secrets/<name>/<service>.env.tmpl`, then
       `./scripts/set-secrets.sh --fix <name>` and audit. Update SECRETS.md.

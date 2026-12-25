@@ -1,19 +1,26 @@
 #!/usr/bin/env bash
-# deploy-lxc.sh <hostname>
+# deploy-lxc.sh [hostname...]
 #
-# Create a NixOS LXC container on this Proxmox host, give it its secrets, and
-# switch it to nixosConfigurations.<hostname> from this repo.
+# Create NixOS LXC containers on this Proxmox node, give them their secrets,
+# and switch each to nixosConfigurations.<hostname> from this repo.
+#
+#   ./scripts/deploy-lxc.sh             # menu: pick from the hosts not yet deployed
+#   ./scripts/deploy-lxc.sh immich      # just that host
+#
+# Hosts that already exist ANYWHERE in the cluster (e.g. migrated to another
+# node) are shown as deployed and never deployed again.
+#
+# Order matters: every selected host's secrets are rendered BEFORE anything is
+# created (one Proton Pass token prompt), so a bad token or a wrong reference
+# stops the run with nothing half-made. headscale goes first when selected. The
+# tailnet join comes last per host, with a single-use key minted on the spot
+# (see join-tailnet.sh). A failed join only warns.
 # Run as root from a checkout of the repo. See docs/deploy.md.
-#
-# Order matters: secrets are rendered BEFORE anything is created, so a bad
-# token or a wrong reference stops the run with nothing half-made. The tailnet
-# join comes last, with a single-use key minted on the spot (see
-# join-tailnet.sh). A failed join only warns, because the container is fine without it.
 
 # shellcheck source=lib/common.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
 
-usage() { echo "usage: $0 <hostname>" >&2; exit 2; }
+usage() { echo "usage: $0 [hostname...]   (no hostname: choose from a menu)" >&2; exit 2; }
 
 # create_container <vmid> <hostname>: the only step that knows about
 # `pct create`, so it can be swapped for OpenTofu later.
@@ -43,7 +50,7 @@ create_container() {
     [[ -n ${CONF[MP$i]} ]] && args+=(--"mp$i" "${CONF[MP$i]}")
   done
 
-  log "creating container $vmid ($host)"
+  log "$host: creating container $vmid on $LOCAL_NODE"
   pct create "${args[@]}"
 }
 
@@ -60,8 +67,7 @@ wait_for_dns() {
   local vmid=$1
   log "waiting for network and DNS inside $vmid"
   for _ in $(seq 1 60); do
-    if pct exec "$vmid" -- "$NIXOS_BIN/getent" hosts github.com >/dev/null 2>&1 \
-      && pct exec "$vmid" -- "$NIXOS_BIN/getent" hosts cache.nixos.org >/dev/null 2>&1; then
+    if ct_exec "$vmid" "getent hosts github.com && getent hosts cache.nixos.org" >/dev/null 2>&1; then
       return 0
     fi
     sleep 3
@@ -69,14 +75,13 @@ wait_for_dns() {
   die "no working DNS inside container $vmid after 3 minutes (check bridge/VLAN/DHCP)"
 }
 
-# flake_ref_for <hostname>: decide where the container builds its config from.
-#   public repo  -> github:<owner>/<repo>/<commit>#<host> (the exact commit checked out here)
-#   private repo -> path:/root/nixos-configs#<host>       (a tarball of this checkout)
-# Sets REBUILD_MODE and FLAKE_REF.
+# rebuild_source: decide where containers build their config from.
+#   public repo  -> github:<owner>/<repo>/<commit> (the exact commit checked out here)
+#   private repo -> path:/root/nixos-configs       (a tarball of this checkout)
 REBUILD_MODE=""
-FLAKE_REF=""
-flake_ref_for() {
-  local host=$1 rev
+FLAKE_BASE=""
+rebuild_source() {
+  local rev
   rev=$(git -C "$REPO_ROOT" rev-parse HEAD)
   if [[ -n $(git -C "$REPO_ROOT" status --porcelain) ]]; then
     die "uncommitted changes in $REPO_ROOT. Commit them, or stash to deploy HEAD"
@@ -88,12 +93,12 @@ flake_ref_for() {
     [[ -n $(git -C "$REPO_ROOT" branch -r --contains "$rev") ]] \
       || die "commit $rev is not on GitHub yet. Push it first"
     REBUILD_MODE=github
-    FLAKE_REF="github:$GITHUB_REPO/$rev#$host"
+    FLAKE_BASE="github:$GITHUB_REPO/$rev"
   else
     REBUILD_MODE=local
-    FLAKE_REF="path:/root/nixos-configs#$host"
+    FLAKE_BASE="path:/root/nixos-configs"
   fi
-  log "rebuild source: $REBUILD_MODE ($FLAKE_REF)"
+  log "rebuild source: $REBUILD_MODE ($FLAKE_BASE)"
 }
 
 push_checkout() {
@@ -107,57 +112,146 @@ push_checkout() {
     && tar -xf /root/nixos-configs.tar -C /root/nixos-configs && rm /root/nixos-configs.tar"
 }
 
-main() {
-  [[ $# -eq 1 ]] || usage
-  local host=$1 vmid
-  require_root
-  require_cmds pct pvesh pvesm pass-cli git awk jq
-  validate_host "$host"
+# status_of <hostname>: "deployed" line, or empty if not deployed anywhere.
+status_of() {
+  local vmid
+  vmid=$(find_vmid "$1")
+  [[ -n $vmid ]] && printf 'deployed: CT %s on %s (%s)' "$vmid" "${CT_NODE[$vmid]}" "${CT_STATUS[$vmid]}"
+  return 0
+}
+
+# choose_hosts: interactive menu of every deployable host and its status
+# across the cluster. Fills SELECTED with the chosen, not-yet-deployed hosts.
+SELECTED=()
+choose_hosts() {
+  local -a hosts open=()
+  local i st answer n
+  mapfile -t hosts < <(deployable_hosts)
+  [[ ${#hosts[@]} -gt 0 ]] || die "no hosts in $REPO_ROOT/hosts"
+  [[ -t 0 ]] || die "no terminal for the menu. Pass hostnames as arguments instead"
+
+  echo >&2
+  echo "  Deployable hosts (status across the whole cluster):" >&2
+  echo >&2
+  for i in "${!hosts[@]}"; do
+    st=$(status_of "${hosts[i]}")
+    if [[ -n $st ]]; then
+      printf '     %-3s %-14s %s\n' "-" "${hosts[i]}" "$st" >&2
+    else
+      open+=("${hosts[i]}")
+      printf '     %-3s %-14s %s\n' "${#open[@]})" "${hosts[i]}" "not deployed" >&2
+    fi
+  done
+  echo >&2
+  [[ ${#open[@]} -gt 0 ]] || { log "everything is already deployed, nothing to do"; exit 0; }
+
+  while true; do
+    read -rp "  Deploy which? Numbers (e.g. 1 3), 'a' = all not deployed, Enter = cancel: " answer
+    [[ -n $answer ]] || { log "cancelled"; exit 0; }
+    SELECTED=()
+    if [[ $answer =~ ^[Aa](ll)?$ ]]; then
+      SELECTED=("${open[@]}")
+      return 0
+    fi
+    for n in ${answer//,/ }; do
+      if [[ $n =~ ^[0-9]+$ ]] && (( n >= 1 && n <= ${#open[@]} )); then
+        [[ " ${SELECTED[*]} " == *" ${open[n-1]} "* ]] || SELECTED+=("${open[n-1]}")
+      else
+        echo "  '$n' isn't one of the numbers above" >&2; SELECTED=(); break
+      fi
+    done
+    [[ ${#SELECTED[@]} -gt 0 ]] && return 0
+  done
+}
+
+# preflight <hostname>: non-secret checks before anything is asked or created.
+preflight() {
+  local host=$1
   load_conf "$host"
+  pvesm path "${CONF[TEMPLATE]}" >/dev/null 2>&1 || die "$host: template not found: ${CONF[TEMPLATE]}"
+  check_nas_here "$host"
+}
 
-  # Non-secret checks first, before asking for the token.
-  [[ -z $(find_vmid "$host") ]] || die "a container named '$host' already exists (use rotate-secrets.sh, or destroy it first)"
-  pvesm path "${CONF[TEMPLATE]}" >/dev/null 2>&1 || die "template not found: ${CONF[TEMPLATE]}"
-  [[ -e /dev/net/tun ]] || die "/dev/net/tun missing on the host"
-  flake_ref_for "$host"
-
-  # 1. Secrets first: a bad token or reference fails here with nothing created.
-  #    (Hosts without secret templates skip Proton Pass entirely.)
-  if compgen -G "$REPO_ROOT/secrets/$host/*.env.tmpl" >/dev/null; then
-    pass_login
-    render_secrets "$host"
-  else
-    log "no secret templates for $host, so no Proton Pass login needed"
-  fi
-
-  # 2. Create and start the container.
+# deploy_one <hostname>: create, start, push secrets, rebuild, join.
+deploy_one() {
+  local host=$1 vmid
+  load_conf "$host"
   vmid=$(pvesh get /cluster/nextid)
   create_container "$vmid" "$host"
-  log "starting $vmid"
+  log "$host: starting $vmid"
   pct start "$vmid"
+  ct_index_refresh
   wait_for_running "$vmid"
   wait_for_dns "$vmid"
 
-  # 3. Secrets in place before any service starts for real.
-  push_secrets "$vmid"
+  # Secrets in place before any service starts for real.
+  push_secrets "$host" "$vmid"
 
-  # 4. Switch to the host's real configuration.
+  # Switch to the host's real configuration.
   [[ $REBUILD_MODE == local ]] && push_checkout "$vmid"
-  log "nixos-rebuild switch --flake $FLAKE_REF (this can take a while)"
-  if ! ct_exec "$vmid" "nixos-rebuild switch --flake '$FLAKE_REF'"; then
-    die "rebuild failed. Container $vmid is left running so you can inspect it:
-    pct enter $vmid      # look around (journalctl -xe)
-    pct destroy $vmid --purge   # then re-run this script"
+  log "$host: nixos-rebuild switch --flake $FLAKE_BASE#$host (this can take a while)"
+  if ! ct_exec "$vmid" "nixos-rebuild switch --flake '$FLAKE_BASE#$host'"; then
+    die "$host: rebuild failed. Container $vmid is left running so you can inspect it:
+    pct enter $vmid             # look around (journalctl -xe)
+    pct destroy $vmid --purge   # then deploy it again"
   fi
 
-  # 5. Join the tailnet with a freshly minted single-use key. This comes after
-  #    the rebuild on purpose: a failed join must never fail the deploy.
+  # Join the tailnet with a freshly minted single-use key. After the rebuild on
+  # purpose: a failed join must never fail the deploy.
   if ! join_tailnet "$vmid"; then
     log "WARNING: $host is deployed but NOT on the tailnet yet. When Headscale is reachable, run:"
     log "    ./scripts/join-tailnet.sh $host"
   fi
+  log "$host: done, container $vmid on $LOCAL_NODE"
+}
 
-  log "done: $host is container $vmid"
+main() {
+  local host st need_token=0
+  local -a wanted=() ordered=()
+  require_root
+  require_cmds pct pvesh pvesm pass-cli git awk jq ssh mountpoint
+  [[ -e /dev/net/tun ]] || die "/dev/net/tun missing on this node"
+  [[ ${1:-} != -* ]] || usage
+  ct_index_refresh
+
+  if [[ $# -eq 0 ]]; then
+    choose_hosts
+    wanted=("${SELECTED[@]}")
+  else
+    for host in "$@"; do
+      validate_host "$host"
+      st=$(status_of "$host")
+      if [[ -n $st ]]; then log "$host is already $st, skipping"; else wanted+=("$host"); fi
+    done
+    [[ ${#wanted[@]} -gt 0 ]] || { log "nothing to deploy"; exit 0; }
+  fi
+
+  # headscale first: the others join the tailnet through it.
+  for host in "${wanted[@]}"; do [[ $host == "$HEADSCALE_CT" ]] && ordered+=("$host"); done
+  for host in "${wanted[@]}"; do [[ $host == "$HEADSCALE_CT" ]] || ordered+=("$host"); done
+
+  # Non-secret checks for every host before asking for anything.
+  rebuild_source
+  for host in "${ordered[@]}"; do
+    preflight "$host"
+    host_has_secrets "$host" && need_token=1
+  done
+
+  echo >&2
+  read -rp "  Deploy ${ordered[*]} on $LOCAL_NODE? [y/N] " st
+  [[ $st =~ ^[Yy]([Ee][Ss])?$ ]] || { log "cancelled"; exit 0; }
+
+  # Secrets for every host first: a bad token or reference stops here with
+  # nothing created. Hosts without templates skip Proton Pass entirely.
+  if [[ $need_token == 1 ]]; then
+    pass_login viewer
+    for host in "${ordered[@]}"; do render_secrets "$host"; done
+  else
+    log "no secret templates for the selected hosts, so no Proton Pass login needed"
+  fi
+
+  for host in "${ordered[@]}"; do deploy_one "$host"; done
+  log "all done: ${ordered[*]}"
 }
 
 main "$@"

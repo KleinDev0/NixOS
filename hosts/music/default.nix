@@ -1,6 +1,11 @@
 # Navidrome (music streaming). Reachable over the tailnet only.
 #
 # Pinned (manual updates only): navidrome.
+#
+# NAS: dataset data/navidrome (the music library) -> /mnt/nas/navidrome ->
+# /srv/music, READ-ONLY. Navidrome's own database and cache stay on the
+# container's disk. On the NAS the library must be readable by 102002
+# (uid 2002 + 100000): owner, group, world-readable, or NFS mapall.
 { config, ... }:
 {
   services.navidrome = {
@@ -9,13 +14,21 @@
     settings = {
       Address = "0.0.0.0"; # The firewall limits access to tailscale0.
       Port = 4533;
-      # Read-only Proxmox bind mount of the music library.
-      MusicFolder = "/srv/music";
+      MusicFolder = "/srv/music"; # the NAS bind mount (container.conf MP0, ro)
       EnableInsightsCollector = false;
     };
     # ND_PASSWORDENCRYPTIONKEY, rendered from secrets/music/navidrome.env.tmpl.
     # Without it, Navidrome encrypts stored passwords with its built-in default key.
     environmentFile = "${config.site.secretsDir}/navidrome.env";
+  };
+
+  # Fixed IDs so access on the NAS never changes (see modules/nas.nix).
+  users.users.navidrome.uid = 2002;
+  users.groups.navidrome.gid = 2002;
+
+  site.nas.navidrome = {
+    path = config.services.navidrome.settings.MusicFolder;
+    units = [ "navidrome" ];
   };
 
   networking.firewall.interfaces.tailscale0.allowedTCPPorts = [

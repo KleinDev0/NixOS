@@ -34,6 +34,7 @@ modules/             baseline every host imports
   ssh.nix            hardened OpenSSH
   firewall.nix       default-deny
   secrets.nix        /var/lib/secrets convention (paths only, never values)
+  nas.nix            NAS bind-mount guard (apps refuse to start without the .nas marker)
   tailscale.nix      Tailscale + Headscale login + Tailscale SSH
   auto-upgrade.nix   nightly upgrade (base nixpkgs only)
 hosts/<name>/        one directory per server/service
@@ -41,8 +42,8 @@ hosts/<name>/        one directory per server/service
   container.conf     Proxmox sizing/network for deploy-lxc.sh (non-secret)
 hosts/lxc-template/  base image every container starts from
 secrets/<name>/      <service>.env.tmpl: pass:// references for pass-cli inject
-scripts/             set-secrets.sh (audit/fill Proton Pass), deploy-lxc.sh,
-                     rotate-secrets.sh, join-tailnet.sh (mint key + join tailnet)
+scripts/             deploy-lxc.sh (menu), set-secrets.sh (audit/fill Proton Pass),
+                     rotate-secrets.sh, join-tailnet.sh, setup-nas.sh (NAS on every node)
 docs/deploy.md       deployment guide
 SECRETS.md           secret inventory
 ```
@@ -55,7 +56,8 @@ not in this public repo: they live in Proton Pass with the secrets (see SECRETS.
 
 ## Deploying
 
-One command per container on the Proxmox host: `./scripts/deploy-lxc.sh <hostname>`.
+From any Proxmox node: `./scripts/deploy-lxc.sh` shows a menu of hosts not yet deployed
+anywhere in the cluster. Containers can be migrated between nodes with Proxmox's own tools.
 Full guide, including one-time setup and rotation: **[docs/deploy.md](docs/deploy.md)**.
 
 ```sh

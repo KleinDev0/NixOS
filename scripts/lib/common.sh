@@ -1,7 +1,9 @@
 # shellcheck shell=bash
-# Shared helpers for deploy-lxc.sh and rotate-secrets.sh.
-# Runs on the Proxmox host (Debian, bash, root), from a checkout of this repo.
-# Sourced, not executed.
+# Shared helpers for the scripts in scripts/.
+# Runs on a Proxmox node (Debian, bash, root), from a checkout of this repo.
+# Cluster-aware: containers are looked up across the whole cluster, and
+# commands for a container run on whichever node currently holds it (over the
+# cluster's own root SSH between nodes). Sourced, not executed.
 
 set -Eeuo pipefail
 umask 077
@@ -11,6 +13,13 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 GITHUB_REPO="KleinDev0/NixOS"
 SECRETS_DIR_IN_CT="/var/lib/secrets"
 NIXOS_BIN="/run/current-system/sw/bin"
+LOCAL_NODE="$(hostname -s)"
+
+# NAS: TrueNAS dataset <pool>/data/<app>, mounted on every node at
+# /mnt/nas/<app> by setup-nas.sh. Each dataset holds a marker file so a missing
+# mount (an empty local folder) is never mistaken for the real data.
+NAS_ROOT="/mnt/nas"
+NAS_MARKER=".nas"
 
 # Defaults for hosts/<name>/container.conf. Every supported key is listed here.
 declare -A CONF=(
@@ -30,13 +39,23 @@ declare -A CONF=(
 log() { printf '==> %s\n' "$*" >&2; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
-require_root() { [[ $EUID -eq 0 ]] || die "run as root on the Proxmox host"; }
+require_root() { [[ $EUID -eq 0 ]] || die "run as root on a Proxmox node"; }
 
 require_cmds() {
   local c
   for c in "$@"; do
     command -v "$c" >/dev/null 2>&1 || die "required command not found: $c"
   done
+}
+
+# deployable_hosts: every host in the repo that can be deployed, sorted.
+deployable_hosts() {
+  local d
+  for d in "$REPO_ROOT"/hosts/*/; do
+    d=$(basename "$d")
+    [[ $d != lxc-template && -f "$REPO_ROOT/hosts/$d/default.nix" ]] && echo "$d"
+  done
+  return 0
 }
 
 # validate_host <hostname>: must be a deployable host defined in this repo.
@@ -48,11 +67,15 @@ validate_host() {
     || die "no host '$host' (expected hosts/$host/default.nix)"
 }
 
-# load_conf <hostname>: read KEY=VALUE lines from hosts/<host>/container.conf
-# into CONF. The file is parsed, never sourced, and unknown keys are an error.
+# load_conf <hostname>: reset CONF to defaults, then read KEY=VALUE lines from
+# hosts/<host>/container.conf. Parsed, never sourced. Unknown keys are an error.
+declare -A CONF_DEFAULTS=()
+for _k in "${!CONF[@]}"; do CONF_DEFAULTS[$_k]=${CONF[$_k]}; done
+unset _k
 load_conf() {
   local file="$REPO_ROOT/hosts/$1/container.conf" line key value
-  [[ -f $file ]] || { log "no $file, using defaults"; return 0; }
+  for key in "${!CONF_DEFAULTS[@]}"; do CONF[$key]=${CONF_DEFAULTS[$key]}; done
+  [[ -f $file ]] || return 0
   while IFS= read -r line || [[ -n $line ]]; do
     [[ $line =~ ^[[:space:]]*(#|$) ]] && continue
     [[ $line =~ ^([A-Z0-9_]+)=(.*)$ ]] || die "$file: bad line: $line"
@@ -62,21 +85,97 @@ load_conf() {
   done <"$file"
 }
 
-# find_vmid <hostname>: print the VMID of the container with that hostname
-# (empty if none, error if more than one).
+# ---------------------------------------------------------------------------
+# Cluster-wide container lookup and remote execution
+# ---------------------------------------------------------------------------
+declare -A CT_BY_NAME=() CT_NODE=() CT_STATUS=() CT_DUPES=()
+
+# ct_index_refresh: (re)load every LXC in the cluster from pvesh.
+ct_index_refresh() {
+  local name vmid node status
+  CT_BY_NAME=() CT_NODE=() CT_STATUS=() CT_DUPES=()
+  while IFS=$'\t' read -r name vmid node status; do
+    [[ -n $name ]] || continue
+    if [[ -n ${CT_BY_NAME[$name]:-} ]]; then CT_DUPES[$name]="${CT_DUPES[$name]:-${CT_BY_NAME[$name]}} $vmid"; fi
+    # shellcheck disable=SC2034 # CT_STATUS is read by deploy-lxc.sh
+    CT_BY_NAME[$name]=$vmid CT_NODE[$vmid]=$node CT_STATUS[$vmid]=$status
+  done < <(pvesh get /cluster/resources --type vm --output-format json \
+    | jq -r '.[] | select(.type == "lxc") | [.name // "", (.vmid | tostring), .node, .status] | @tsv')
+}
+
+# find_vmid <hostname>: VMID of the container with that name anywhere in the
+# cluster (empty if none, error if more than one).
 find_vmid() {
-  local ids
-  # pct list columns: VMID Status [Lock] Name, so Name is the last field.
-  ids=$(pct list | awk -v h="$1" 'NR > 1 && $NF == h { print $1 }')
-  [[ $(grep -c . <<<"$ids") -le 1 ]] || die "more than one container named '$1': $ids"
-  printf '%s' "$ids"
+  [[ ${#CT_NODE[@]} -gt 0 ]] || ct_index_refresh
+  [[ -z ${CT_DUPES[$1]:-} ]] || die "more than one container named '$1' in the cluster: ${CT_DUPES[$1]}"
+  printf '%s' "${CT_BY_NAME[$1]:-}"
+}
+
+# node_of <vmid>: the node that currently holds the container.
+node_of() {
+  [[ -n ${CT_NODE[$1]:-} ]] || ct_index_refresh
+  [[ -n ${CT_NODE[$1]:-} ]] || die "container $1 not found in the cluster"
+  printf '%s' "${CT_NODE[$1]}"
+}
+
+# on_node <node> <cmd...>: run a command on a cluster node (locally if it's this one).
+on_node() {
+  local node=$1; shift
+  if [[ $node == "$LOCAL_NODE" ]]; then
+    "$@"
+  else
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "root@$node" -- "$(printf '%q ' "$@")"
+  fi
 }
 
 # ct_exec <vmid> <command string>: run a command inside a NixOS container.
 # pct exec does not get a NixOS PATH, so use a login shell by full path.
 ct_exec() {
-  local vmid=$1; shift
-  pct exec "$vmid" -- "$NIXOS_BIN/bash" -lc "$1"
+  on_node "$(node_of "$1")" pct exec "$1" -- "$NIXOS_BIN/bash" -lc "$2"
+}
+
+# ct_push <vmid> <local file> <path in container>: copy a file in as root, 0600.
+# For a container on another node the content goes over SSH stdin (never in
+# arguments) into /dev/shm there, and is removed straight after.
+ct_push() {
+  local vmid=$1 src=$2 dst=$3 node
+  node=$(node_of "$vmid")
+  if [[ $node == "$LOCAL_NODE" ]]; then
+    pct push "$vmid" "$src" "$dst" --perms 600 --user 0 --group 0
+  else
+    # shellcheck disable=SC2016 # expanded by bash on the remote node, on purpose
+    on_node "$node" bash -c 'umask 077; f=$(mktemp -p /dev/shm); trap "rm -f \"\$f\"" EXIT
+      cat >"$f"; pct push "$1" "$f" "$2" --perms 600 --user 0 --group 0' _ "$vmid" "$dst" <"$src"
+  fi
+}
+
+# ct_running <vmid>: true if the container is running right now.
+ct_running() {
+  on_node "$(node_of "$1")" pct status "$1" | grep -q 'status: running'
+}
+
+# ---------------------------------------------------------------------------
+# NAS mounts
+# ---------------------------------------------------------------------------
+# nas_sources: the /mnt/nas/<app> sources in the current CONF's MP entries.
+nas_sources() {
+  local i src
+  for i in 0 1 2 3; do
+    src=${CONF[MP$i]%%,*}
+    [[ $src == "$NAS_ROOT"/* ]] && echo "$src"
+  done
+  return 0
+}
+
+# check_nas_here <hostname>: the host's NAS mounts must be mounted on this node
+# and contain the marker, so a container never starts on an empty local folder.
+check_nas_here() {
+  local src
+  while read -r src; do
+    [[ -n $src ]] || continue
+    mountpoint -q "$src" || die "$1: $src is not mounted on $LOCAL_NODE. Run scripts/setup-nas.sh (see docs/deploy.md)"
+    [[ -e "$src/$NAS_MARKER" ]] || die "$1: $src is mounted but has no $NAS_MARKER marker. Wrong dataset? Create it on the NAS once: touch $src/$NAS_MARKER"
+  done < <(nas_sources)
 }
 
 # ---------------------------------------------------------------------------
@@ -85,7 +184,7 @@ ct_exec() {
 PASS_SESSION_DIR=""
 RENDER_DIR=""
 JOIN_DIR=""
-RENDERED=() # service names rendered into $RENDER_DIR/<service>.env
+declare -A RENDERED=() # host -> space-separated services rendered into $RENDER_DIR/<host>/
 
 cleanup() {
   local rc=$?
@@ -163,49 +262,53 @@ pass_login() {
   pass-cli info >/dev/null 2>&1 || die "pass-cli session check (pass-cli info) failed"
 }
 
+# host_has_secrets <hostname>: true if the host has secret templates.
+host_has_secrets() {
+  compgen -G "$REPO_ROOT/secrets/$1/*.env.tmpl" >/dev/null
+}
+
 # render_secrets <hostname>: render every secrets/<host>/*.env.tmpl into
-# $RENDER_DIR, then check that every reference actually resolved.
+# $RENDER_DIR/<host>/, then check that every reference actually resolved.
 render_secrets() {
   local host=$1 tmpl svc out line
-  local dir="$REPO_ROOT/secrets/$host"
+  local -a templates done=()
   shopt -s nullglob
-  local templates=("$dir"/*.env.tmpl)
+  templates=("$REPO_ROOT/secrets/$host"/*.env.tmpl)
   shopt -u nullglob
-  if [[ ${#templates[@]} -eq 0 ]]; then
-    log "no secret templates for $host"
-    return 0
-  fi
+  RENDERED[$host]=""
+  [[ ${#templates[@]} -gt 0 ]] || return 0
+  mkdir -p "$RENDER_DIR/$host"
 
   for tmpl in "${templates[@]}"; do
     svc=$(basename "$tmpl" .env.tmpl)
-    out="$RENDER_DIR/$svc.env"
-    log "rendering secrets/$host/$svc.env.tmpl"
+    out="$RENDER_DIR/$host/$svc.env"
+    log "$host: rendering secrets/$host/$svc.env.tmpl"
     pass-cli inject --in-file "$tmpl" --out-file "$out" --force --file-mode 0600 >/dev/null \
-      || die "pass-cli inject failed for $svc"
+      || die "$host: pass-cli inject failed for $svc"
     # inject's exit code on unresolved references is undocumented, so verify.
-    [[ -s $out ]] || die "$svc: rendered file is empty or missing"
+    [[ -s $out ]] || die "$host: $svc: rendered file is empty or missing"
     if grep -qE '\{\{|pass://' "$out"; then
-      die "$svc: unresolved reference left in output (check item/field names)"
+      die "$host: $svc: unresolved reference left in output (check item/field names)"
     fi
     while IFS= read -r line || [[ -n $line ]]; do
       [[ $line =~ ^[[:space:]]*(#|$) ]] && continue
       [[ $line =~ ^[A-Za-z_][A-Za-z0-9_]*=.+$ ]] \
-        || die "$svc: line for '${line%%=*}' is malformed or has an empty value"
+        || die "$host: $svc: line for '${line%%=*}' is malformed or has an empty value"
     done <"$out"
-    RENDERED+=("$svc")
+    done+=("$svc")
   done
+  RENDERED[$host]="${done[*]}"
 }
 
-# push_secrets <vmid>: copy rendered files into the container as root, 0600.
+# push_secrets <hostname> <vmid>: copy the host's rendered files into the container.
 push_secrets() {
-  local vmid=$1 svc
-  [[ ${#RENDERED[@]} -gt 0 ]] || return 0
+  local host=$1 vmid=$2 svc
+  [[ -n ${RENDERED[$host]:-} ]] || return 0
   # pct push needs the target directory to exist.
   ct_exec "$vmid" "install -d -m 0700 -o root -g root $SECRETS_DIR_IN_CT"
-  for svc in "${RENDERED[@]}"; do
-    log "pushing $svc.env"
-    pct push "$vmid" "$RENDER_DIR/$svc.env" "$SECRETS_DIR_IN_CT/$svc.env" \
-      --perms 600 --user 0 --group 0
+  for svc in ${RENDERED[$host]}; do
+    log "$host: pushing $svc.env"
+    ct_push "$vmid" "$RENDER_DIR/$host/$svc.env" "$SECRETS_DIR_IN_CT/$svc.env"
   done
 }
 
@@ -221,7 +324,7 @@ units_for_service() {
 # ---------------------------------------------------------------------------
 # Pre-auth keys are short-lived and single-use, so they are never stored
 # (not in Proton Pass, not in the repo). When a container needs to join:
-#   - a fresh key is minted on the Headscale container (same Proxmox host)
+#   - a fresh key is minted on the Headscale container (any node in the cluster)
 #   - the Headscale URL is read from that container's runtime env file, so the
 #     domain never appears in the repo or in any other host's config
 #   - the key is pushed as a file, used once via `tailscale up --auth-key=file:`,
@@ -243,8 +346,8 @@ ts_state() {
 headscale_vmid() {
   local hs
   hs=$(find_vmid "$HEADSCALE_CT")
-  [[ -n $hs ]] || { log "no '$HEADSCALE_CT' container on this Proxmox host"; return 1; }
-  pct status "$hs" | grep -q 'status: running' || { log "'$HEADSCALE_CT' ($hs) is not running"; return 1; }
+  [[ -n $hs ]] || { log "no '$HEADSCALE_CT' container in the cluster"; return 1; }
+  ct_running "$hs" || { log "'$HEADSCALE_CT' ($hs) is not running"; return 1; }
   printf '%s' "$hs"
 }
 
@@ -287,7 +390,7 @@ prompt_preauth_key() {
     echo
     echo "    sudo $MINT_CMD"
     echo
-    echo "  (from the Proxmox host: pct exec <headscale-vmid> -- $NIXOS_BIN/bash -lc '$MINT_CMD')"
+    echo "  (from a Proxmox node: pct exec <headscale-vmid> -- $NIXOS_BIN/bash -lc '$MINT_CMD')"
     echo "  Single-use and short-lived, so make it right before you paste. Enter skips the join."
   } >&2
   read -rsp "  Pre-auth key (hidden): " key; printf '\n' >&2
@@ -317,7 +420,7 @@ join_tailnet() {
   unset key
 
   ct_exec "$vmid" "install -d -m 0700 -o root -g root $SECRETS_DIR_IN_CT"
-  pct push "$vmid" "$JOIN_DIR/authkey" "$KEY_FILE_IN_CT" --perms 600 --user 0 --group 0
+  ct_push "$vmid" "$JOIN_DIR/authkey" "$KEY_FILE_IN_CT"
   rm -rf -- "$JOIN_DIR"; JOIN_DIR=""
 
   if [[ -n $force ]]; then

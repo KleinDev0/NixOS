@@ -5,6 +5,7 @@
     ./lxc.nix
     ./base.nix
     ./secrets.nix
+    ./nas.nix
     ./ssh.nix
     ./firewall.nix
     ./tailscale.nix
