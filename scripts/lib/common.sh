@@ -262,19 +262,34 @@ pass_login() {
   pass-cli info >/dev/null 2>&1 || die "pass-cli session check (pass-cli info) failed"
 }
 
-# host_has_secrets <hostname>: true if the host has secret templates.
-host_has_secrets() {
-  compgen -G "$REPO_ROOT/secrets/$1/*.env.tmpl" >/dev/null
+# host_templates <hostname>: the host's secret templates, one path per line:
+# its own secrets/<host>/*.env.tmpl plus the shared secrets/common/*.env.tmpl
+# (e.g. the admin SSH key, which every host gets). A host template wins over a
+# common one with the same service name.
+host_templates() {
+  local f svc
+  local -A seen=()
+  shopt -s nullglob
+  for f in "$REPO_ROOT/secrets/$1"/*.env.tmpl "$REPO_ROOT/secrets/common"/*.env.tmpl; do
+    svc=$(basename "$f" .env.tmpl)
+    [[ -z ${seen[$svc]:-} ]] || continue
+    seen[$svc]=1
+    echo "$f"
+  done
+  shopt -u nullglob
 }
 
-# render_secrets <hostname>: render every secrets/<host>/*.env.tmpl into
+# host_has_secrets <hostname>: true if the host has any secret templates.
+host_has_secrets() {
+  [[ -n $(host_templates "$1") ]]
+}
+
+# render_secrets <hostname>: render every template from host_templates into
 # $RENDER_DIR/<host>/, then check that every reference actually resolved.
 render_secrets() {
   local host=$1 tmpl svc out line
   local -a templates done=()
-  shopt -s nullglob
-  templates=("$REPO_ROOT/secrets/$host"/*.env.tmpl)
-  shopt -u nullglob
+  mapfile -t templates < <(host_templates "$host")
   RENDERED[$host]=""
   [[ ${#templates[@]} -gt 0 ]] || return 0
   mkdir -p "$RENDER_DIR/$host"
@@ -282,7 +297,7 @@ render_secrets() {
   for tmpl in "${templates[@]}"; do
     svc=$(basename "$tmpl" .env.tmpl)
     out="$RENDER_DIR/$host/$svc.env"
-    log "$host: rendering secrets/$host/$svc.env.tmpl"
+    log "$host: rendering ${tmpl#"$REPO_ROOT"/}"
     pass-cli inject --in-file "$tmpl" --out-file "$out" --force --file-mode 0600 >/dev/null \
       || die "$host: pass-cli inject failed for $svc"
     # inject's exit code on unresolved references is undocumented, so verify.

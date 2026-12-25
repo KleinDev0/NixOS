@@ -134,8 +134,8 @@ scripts' default `TEMPLATE=local:vztmpl/nixos-lxc-template.tar.xz` finds it.
 Rebuild and re-upload it now and then. The template only needs to boot and run
 `nixos-rebuild`, because each container switches to its own config straight away.
 
-> The build fails until `site.adminSshKeys` in `site.nix` has at least one public
-> key. This is deliberate, so a server nobody can log in to can't be built.
+> Your SSH public key isn't baked into the template (or any host). Every deploy
+> installs it from the Proton Pass item `admin-ssh`.
 
 ### Clone the repo on the Proxmox host
 
@@ -239,8 +239,8 @@ The script:
 6. runs `nixos-rebuild switch --flake …#<host>` inside the container
 7. joins the tailnet with a freshly minted single-use key (see [Tailnet join](#tailnet-join))
 
-Hosts with no secret templates (e.g. `immich`) need no token. If none of the
-selected hosts have secret templates, there's no prompt at all.
+Every host gets at least the shared `admin-ssh` item (your SSH public key), so
+every deploy asks for the token once.
 If the rebuild fails, the container is left running for inspection. The script
 prints the `pct enter` / `pct destroy` commands. A failed tailnet join only warns,
 because the container works without it. Fix it later with `join-tailnet.sh`.

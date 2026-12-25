@@ -39,18 +39,16 @@ in
   users.users.${cfg.adminUser} = {
     isNormalUser = true;
     extraGroups = [ "wheel" ];
-    openssh.authorizedKeys.keys = cfg.adminSshKeys;
-    # No password: the only way in is an SSH key (or `pct enter` on the host).
+    # No password. The SSH key is NOT in Nix (the repo is public): it comes from
+    # Proton Pass at deploy time and is installed by the admin-ssh unit
+    # (modules/ssh.nix). `pct enter` on the Proxmox node always works too.
     hashedPassword = "!";
   };
   users.users.root.hashedPassword = "!";
-
-  assertions = [
-    {
-      assertion = cfg.adminSshKeys != [ ];
-      message = "site.adminSshKeys is empty. Add at least one public key in site.nix or nobody can log in.";
-    }
-  ];
+  # NixOS refuses to build when no wheel user has a password or key *in Nix*.
+  # The key is provisioned at runtime instead, and every deploy pushes it
+  # (secrets/common/admin-ssh.env.tmpl), so this check doesn't apply.
+  users.allowNoPasswordLogin = true;
 
   # Key-only logins have no password to type, so wheel uses sudo without one.
   # Only wheel members can run the sudo binary at all.

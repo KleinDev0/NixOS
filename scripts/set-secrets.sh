@@ -6,6 +6,7 @@
 #   ./scripts/set-secrets.sh music              # AUDIT (default): read-only report
 #   ./scripts/set-secrets.sh --fix music        # create missing items, fill missing/empty fields
 #   ./scripts/set-secrets.sh --update music navidrome   # re-enter every field of that item
+#   ./scripts/set-secrets.sh common             # the shared items every host gets (admin-ssh)
 #
 # Item and field names come from secrets/<host>/<service>.env.tmpl, so they
 # always match what deploy-lxc.sh reads.
@@ -41,7 +42,7 @@
 source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
 
 usage() {
-  echo "usage: $0 [--fix | --update] <hostname> [service...]" >&2
+  echo "usage: $0 [--fix | --update] <hostname|common> [service...]" >&2
   exit 2
 }
 
@@ -49,6 +50,12 @@ MODE=audit
 PLACEHOLDERS=(none)
 
 # --- template parsing ------------------------------------------------------
+# template_for <host> <service>: path of the template that host uses for that
+# service (its own, or the shared one in secrets/common/). Empty if none.
+template_for() {
+  host_templates "$1" | grep -m1 "/$2\.env\.tmpl$" || true
+}
+
 # For one .env.tmpl: TPL_VAULT, TPL_ITEM, TPL_FIELDS (in file order).
 TPL_VAULT="" TPL_ITEM=""
 TPL_FIELDS=()
@@ -124,7 +131,8 @@ A_OLD_ID=""
 A_NEED=()         # fields that are missing or empty
 declare -A CURRENT=()
 audit_service() {
-  local host=$1 svc=$2 tmpl="$REPO_ROOT/secrets/$1/$2.env.tmpl"
+  local host=$1 svc=$2 tmpl
+  tmpl=$(template_for "$1" "$2")
   local -a ids issues=() notes=()
   local f v kind meta stale p
   parse_template "$tmpl"
@@ -211,7 +219,8 @@ confirm() {
 # write_service <host> <service>: after audit_service. --fix prompts for
 # A_NEED only; --update prompts for every field.
 write_service() {
-  local host=$1 svc=$2 tmpl="$REPO_ROOT/secrets/$1/$2.env.tmpl"
+  local host=$1 svc=$2 tmpl
+  tmpl=$(template_for "$1" "$2")
   local ref="$TPL_VAULT/$TPL_ITEM" f i new_id share changed=0 can_keep
   local -a new_ids
   local -A NEW=() KIND=() ASK=()
@@ -256,7 +265,7 @@ write_service() {
   {
     for f in "${TPL_FIELDS[@]}"; do printf '%s\0%s\0' "$f" "${NEW[$f]}"; done
   } | jq -Rs --arg title "$TPL_ITEM" \
-      --arg note "Managed by nixos-configs: secrets/$host/$svc.env.tmpl. Edit with scripts/set-secrets.sh." '
+      --arg note "Managed by nixos-configs: ${tmpl#"$REPO_ROOT"/}. Edit with scripts/set-secrets.sh." '
       split("\u0000") | .[:-1]
       | [range(0; length; 2) as $i | {kind: "hidden", title: .[$i], value: .[$i + 1]}]
       | {title: $title, note: $note, extra_fields: .}' \
@@ -299,19 +308,17 @@ main() {
   done
   [[ -n $host ]] || usage
   require_cmds pass-cli jq base64 head awk
-  validate_host "$host"
+  [[ $host == common ]] || validate_host "$host"
 
   if [[ ${#services[@]} -eq 0 ]]; then
-    shopt -s nullglob
-    for tmpl in "$REPO_ROOT/secrets/$host"/*.env.tmpl; do services+=("$(basename "$tmpl" .env.tmpl)"); done
-    shopt -u nullglob
+    while read -r tmpl; do services+=("$(basename "$tmpl" .env.tmpl)"); done < <(host_templates "$host")
     if [[ ${#services[@]} -eq 0 ]]; then
       log "$host has no stored secrets (Tailscale keys are minted at join time, see join-tailnet.sh)"
       exit 0
     fi
   fi
   for svc in "${services[@]}"; do
-    [[ -f "$REPO_ROOT/secrets/$host/$svc.env.tmpl" ]] || die "no template secrets/$host/$svc.env.tmpl"
+    [[ -n $(template_for "$host" "$svc") ]] || die "no template for '$svc' in secrets/$host/ or secrets/common/"
   done
 
   if [[ $MODE == audit ]]; then

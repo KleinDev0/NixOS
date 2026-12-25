@@ -22,6 +22,7 @@ pass-cli docs contradict themselves on whether field names are case-sensitive).
 
 | Host | Service | Variable | Reference | What it is | How to get it |
 |---|---|---|---|---|---|
+| *(all hosts)* | admin-ssh | `ADMIN_SSH_KEY` | `pass://PassCLI/admin-ssh/ADMIN_SSH_KEY` | Your SSH **public** key for the `admin` login (one line, `ssh-ed25519 AAAA… comment`). Not secret, but it identifies you, so it's kept out of the repo. Installed by the `admin-ssh` unit. Private keys are refused. | `cat ~/.ssh/id_ed25519.pub` on your workstation. Template: `secrets/common/admin-ssh.env.tmpl`. |
 | headscale | headscale | `HEADSCALE_SERVER_URL` | `pass://PassCLI/headscale-headscale/HEADSCALE_SERVER_URL` | Public Headscale URL (`https://headscale.<your-domain>`). Not secret, but kept out of the public repo. | Your choice. Must match the Pangolin resource. |
 | headscale | headscale | `HEADSCALE_DNS_BASE_DOMAIN` | `pass://PassCLI/headscale-headscale/HEADSCALE_DNS_BASE_DOMAIN` | MagicDNS suffix: hosts resolve as `<host>.<this>`. Not secret, kept out of the repo. | Your choice. It must not contain the Headscale URL's domain, or Headscale refuses to start. |
 | headscale | newt | `PANGOLIN_ENDPOINT` | `pass://PassCLI/headscale-newt/PANGOLIN_ENDPOINT` | Your public Pangolin server (`https://pangolin.<your-domain>`). Not secret, kept out of the repo. | Shown with the ID and secret when you create the Newt site. |
@@ -35,7 +36,9 @@ runtime: Headscale reads `HEADSCALE_*` environment variables over its config fil
 and Newt reads `PANGOLIN_ENDPOINT`. Nix holds only `.invalid` placeholders, and
 Headscale refuses to start until the real values are present.
 
-`immich` has no stored secrets at all, so its deploy doesn't ask for a token.
+**Shared items** (`secrets/common/`) are rendered for every host. Right now that's
+only `admin-ssh`, your SSH public key. Audit or fill it with
+`./scripts/set-secrets.sh common`.
 Headscale and Immich themselves need no secrets: Headscale generates its own keys in
 `/var/lib/headscale`, and Immich talks to its local PostgreSQL over a Unix socket.
 

@@ -27,7 +27,7 @@ Each container runs one service, and everything lives in this flake.
 
 ```
 flake.nix            inputs (base + pinned per service) and host list
-site.nix             site-wide settings: admin user, SSH keys, Headscale URL, flake URL
+site.nix             site-wide settings: admin user name, flake URL, time zone
 modules/             baseline every host imports
   lxc.nix            Proxmox LXC support
   base.nix           minimal profile, users, sudo, nix settings, pinned package sets
@@ -50,9 +50,10 @@ SECRETS.md           secret inventory
 
 ## Before first deploy
 
-Add your SSH public key in `site.nix` (required: the build fails without it).
-Domains (Headscale URL, MagicDNS domain, Pangolin endpoint) are deliberately
-not in this public repo: they live in Proton Pass with the secrets (see SECRETS.md).
+Nothing identifying is in this public repo: your SSH public key, the domains
+(Headscale URL, MagicDNS domain, Pangolin endpoint) and the NAS address live in
+Proton Pass or on the Proxmox node, and are applied at deploy time (see SECRETS.md).
+The repo builds as-is (`nix flake check`).
 
 ## Deploying
 

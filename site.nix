@@ -6,12 +6,6 @@
     # Login user for SSH. Root login over SSH is disabled.
     adminUser = "admin";
 
-    # Public SSH keys allowed to log in as adminUser.
-    # Evaluation fails while this list is empty, so a host can't be built
-    # that nobody can log in to.
-    # TODO: add your key(s), e.g. "ssh-ed25519 AAAA... you@laptop"
-    adminSshKeys = [ ];
-
     # Where hosts fetch this flake from when they auto-upgrade (the default
     # branch of the public GitHub repo). Set to null to turn auto-upgrade off.
     flakeUrl = "github:KleinDev0/NixOS";
