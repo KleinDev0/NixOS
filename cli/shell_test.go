@@ -77,7 +77,7 @@ func TestValidators(t *testing.T) {
 	cases := []c{
 		{validURL, "https://headscale.example.com", true},
 		{validURL, "https://hs.example.com:8443/", true},
-		{validURL, "http://10.0.0.1:8080", true},
+		{validURL, "http://192.0.2.1:8080", true},
 		{validURL, "https://example.com/path", false},
 		{validURL, "https://example.com\n", false},
 		{validURL, "https://a.com';id;'", false},
