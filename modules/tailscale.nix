@@ -19,4 +19,9 @@
     # Applied on every start, so Tailscale SSH stays on even after a manual join.
     extraSetFlags = [ "--ssh" ];
   };
+
+  # And on every switch. By default only a starting tailscaled runs this unit,
+  # so a changed flag (such as --hostname, modules/host-conf.nix) would wait
+  # for the next restart.
+  systemd.services.tailscaled-set.wantedBy = [ "multi-user.target" ];
 }
