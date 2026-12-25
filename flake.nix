@@ -51,11 +51,13 @@
     {
       nixosConfigurations = builtins.mapAttrs mkHost hosts;
 
-      # Proxmox LXC template tarball, using nixpkgs' native image builder:
+      # Proxmox LXC template tarball. modules/lxc.nix already imports proxmox-lxc.nix,
+      # so the system's own image is used (system.build.images.proxmox-lxc would
+      # import it a second time and warn). Same derivation either way.
       #   nix build .#lxc-template
       #   -> result/tarball/nixos-image-lxc-proxmox-*.tar.xz
       packages.x86_64-linux.lxc-template =
-        self.nixosConfigurations.lxc-template.config.system.build.images.proxmox-lxc;
+        self.nixosConfigurations.lxc-template.config.system.build.image;
 
       # `nix flake check` builds every host's system closure (eval + build).
       checks.x86_64-linux = builtins.mapAttrs (

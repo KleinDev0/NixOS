@@ -159,10 +159,10 @@ App data lives on the NAS, one dataset per app under a parent dataset called
 `data`. Each dataset is mounted on **every** Proxmox node at `/mnt/nas/<app>`
 and bind-mounted into its container. Nothing appears in the Proxmox storage menu.
 
-| App | NAS dataset | Node mount | In the container | Owner on the NAS |
+| App | NAS dataset | Node mount | In the container | NFS share: Mapall User / Group |
 |---|---|---|---|---|
-| Immich | `<pool>/data/immich` | `/mnt/nas/immich` | `/var/lib/immich` (read-write) | `102001:102001`, mode `0700` |
-| Navidrome | `<pool>/data/navidrome` (music library) | `/mnt/nas/navidrome` | `/srv/music` (read-only) | readable by `102002` |
+| Immich | `<pool>/data/immich` | `/mnt/nas/immich` | `/var/lib/immich` (read-write) | `102001` / `102001` |
+| Navidrome | `<pool>/data/navidrome` (music library) | `/mnt/nas/navidrome` | `/srv/music` (read-only) | `102002` / `102002` |
 
 Why 102001: the containers are unprivileged, so a uid N inside is uid 100000+N
 outside. Immich runs as uid 2001 and Navidrome as 2002, pinned in Nix so they
@@ -172,13 +172,32 @@ never change.
 
 1. Create the child dataset under `data` with the **Generic** preset (not SMB:
    that makes names case-insensitive and uses Windows-style permissions).
-2. Set its owner as in the table above (numeric IDs; TrueNAS doesn't need users
-   with those names). Or set the NFS share's **Mapall User/Group** to those IDs.
-3. Add an **NFS share** for that dataset. Allow every Proxmox node's address.
-   Keep numeric IDs (NFSv3, or NFSv4 without ID mapping).
+2. Set the dataset's owner to the same numeric IDs as in the table, mode `0700`
+   for Immich. TrueNAS doesn't need users with those names. The Navidrome library
+   only has to be readable (world-readable is fine).
+3. Add an **NFS share** for that dataset:
+   - **Mapall User** and **Mapall Group**: the IDs from the table. Required:
+     see *Why Mapall* below.
+   - **Hosts / Networks**: only your Proxmox nodes' addresses. With Mapall,
+     anything allowed to mount the share gets the app's full access to it.
+   - Navidrome: tick **Read Only** too (the container mount is read-only anyway).
 4. Create the marker file at the dataset's root: `touch .nas` (e.g. from the
    TrueNAS shell: `touch /mnt/<pool>/data/immich/.nas`). Apps refuse to start
    without it, so an unmounted (empty) folder is never mistaken for your data.
+
+**Why Mapall.** NFS checks access by the uid the client sends, and two things
+check the share as root, not as the app:
+
+- `deploy-lxc.sh` and `setup-nas.sh` look for `.nas` as root on the node. TrueNAS
+  squashes root to `nobody` by default, which can't look inside a `0700` directory.
+- systemd in the container checks `.nas` before starting the app (Immich's
+  `AssertPathExists`). Container root reaches the NAS as uid 100000.
+
+Both would fail with owner-only permissions, and Immich would refuse to start.
+Mapall makes every request from the nodes count as the app's uid, so the checks
+and the app all work, and anything written lands owned by the app.
+(Not tested against TrueNAS yet: if `setup-nas.sh --check` reports
+"no .nas marker", check the Mapall settings first.)
 
 **On Proxmox, once for the whole cluster:**
 
@@ -203,7 +222,9 @@ boot order), and add encryption overhead on a link that never leaves your LAN.
 
 **Moving your existing data in:** deploy first, then stop the app
 (`systemctl stop immich-server` in the container), copy the data into the dataset
-on the NAS with the owner above, and start it again. Immich's database is on the
+on the NAS, and start it again. Data copied through the NFS mount gets the right
+owner automatically. If you copy on TrueNAS itself, `chown -R` it to the IDs in
+the table afterwards. Immich's database is on the
 container's own disk, not the NAS, so restore its database dump inside the container.
 
 ## 2. Deploying a container
@@ -230,14 +251,18 @@ The script:
 2. checks the template and that each host's NAS mounts are mounted **with their
    `.nas` marker** on this node, before asking for anything
 3. asks once for the token, logs in to pass-cli (session in `/dev/shm`) and renders
-   every selected host's `secrets/<host>/*.env.tmpl`. It checks that every
-   reference resolved to a non-empty value.
+   every selected host's `secrets/<host>/*.env.tmpl`, plus the shared
+   `secrets/common/` ones (the admin SSH key). It checks that every reference
+   resolved to a non-empty value, and stops if the admin key didn't render.
 4. per host (headscale first): `pct create` on this node with the next free ID,
    `--ostype unmanaged --unprivileged 1 --features nesting=1`, sized from
    `hosts/<host>/container.conf`; starts it and waits until DNS works inside
 5. pushes each secret to `/var/lib/secrets/<service>.env` (0600, root)
 6. runs `nixos-rebuild switch --flake …#<host>` inside the container
-7. joins the tailnet with a freshly minted single-use key (see [Tailnet join](#tailnet-join))
+7. installs the admin SSH key (re-runs the `admin-ssh` unit) and **stops if no key
+   was installed**. NixOS's own "nobody can log in" check is off because the key
+   isn't in Nix, so this is what replaces it
+8. joins the tailnet with a freshly minted single-use key (see [Tailnet join](#tailnet-join))
 
 Every host gets at least the shared `admin-ssh` item (your SSH public key), so
 every deploy asks for the token once.
@@ -286,6 +311,37 @@ stable address, set `HWADDR` in `container.conf` and add a DHCP reservation.
 
 **Bind mounts** (`MP0=` in `container.conf`): see [NAS storage](#nas-storage-truenas).
 NAS mounts always carry `shared=1` so the container can be migrated.
+
+### Tailscale SSH needs a Headscale policy (off for now)
+
+Every host runs `tailscale up --ssh`, but Headscale ships no SSH rules unless its
+policy has an `ssh` section. With no policy, it sends every node an empty rule
+list and Tailscale SSH refuses all connections. (Read in the pinned Headscale
+0.29.9 source, `hscontrol/policy/v2/filter.go`.) Until then, use OpenSSH
+(`ssh admin@<host>`, also over the tailnet), which works either way.
+
+To turn it on, a policy like this works. It passed `headscale policy check` on
+the pinned version:
+
+```json
+{
+  "tagOwners": { "tag:services": [] },
+  "ssh": [
+    { "action": "accept", "src": ["autogroup:member"], "dst": ["tag:services"], "users": ["admin"] }
+  ]
+}
+```
+
+- It has no `acls` or `grants`, so Headscale keeps allowing all traffic between
+  nodes, as it does today. Adding either one switches to deny-by-default.
+- `tag:services` must stay in `tagOwners`, or minting tagged pre-auth keys fails.
+- **Think about who this lets in.** Any device of any Headscale user gets a shell
+  as `admin`, without an SSH key. `admin` has passwordless sudo, so that is root
+  on every server.
+
+To apply it, save it as `hosts/headscale/policy.hujson` and set
+`services.headscale.settings.policy = { mode = "file"; path = ./policy.hujson; };`.
+It names no domains or people, so it can live in the repo.
 
 ### First rollout order
 

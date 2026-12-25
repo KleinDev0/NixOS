@@ -201,6 +201,16 @@ deploy_one() {
     pct destroy $vmid --purge   # then deploy it again"
   fi
 
+  # The admin SSH key replaces NixOS's lockout check, so a missing key is fatal.
+  log "$host: installing the admin SSH key"
+  if ! install_admin_ssh "$vmid"; then
+    die "$host: the admin SSH key is NOT installed, so every SSH login would be refused.
+    Container $vmid is left running (pct enter still works):
+    pct enter $vmid; journalctl -u $ADMIN_SSH_SVC   # why (empty value, or not a public key?)
+    ./scripts/set-secrets.sh --fix common        # correct ADMIN_SSH_KEY in Proton Pass
+    ./scripts/rotate-secrets.sh $host && ./scripts/join-tailnet.sh $host"
+  fi
+
   # Join the tailnet with a freshly minted single-use key. After the rebuild on
   # purpose: a failed join must never fail the deploy.
   if ! join_tailnet "$vmid"; then
@@ -250,7 +260,10 @@ main() {
   # nothing created. Hosts without templates skip Proton Pass entirely.
   if [[ $need_token == 1 ]]; then
     pass_login viewer
-    for host in "${ordered[@]}"; do render_secrets "$host"; done
+    for host in "${ordered[@]}"; do
+      render_secrets "$host"
+      require_admin_ssh_rendered "$host"
+    done
   else
     log "no secret templates for the selected hosts, so no Proton Pass login needed"
   fi

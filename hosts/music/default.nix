@@ -4,8 +4,8 @@
 #
 # NAS: dataset data/navidrome (the music library) -> /mnt/nas/navidrome ->
 # /srv/music, READ-ONLY. Navidrome's own database and cache stay on the
-# container's disk. On the NAS the library must be readable by 102002
-# (uid 2002 + 100000): owner, group, world-readable, or NFS mapall.
+# container's disk. On the NAS: the library readable by 102002 (uid 2002 +
+# 100000; world-readable is fine), NFS share Mapall 102002/102002, Read Only.
 { config, ... }:
 {
   services.navidrome = {

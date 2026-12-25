@@ -174,7 +174,7 @@ check_nas_here() {
   while read -r src; do
     [[ -n $src ]] || continue
     mountpoint -q "$src" || die "$1: $src is not mounted on $LOCAL_NODE. Run scripts/setup-nas.sh (see docs/deploy.md)"
-    [[ -e "$src/$NAS_MARKER" ]] || die "$1: $src is mounted but has no $NAS_MARKER marker. Wrong dataset? Create it on the NAS once: touch $src/$NAS_MARKER"
+    [[ -e "$src/$NAS_MARKER" ]] || die "$1: $src is mounted but has no $NAS_MARKER marker (or root can't see it). Check the NFS share's Mapall User/Group (docs/deploy.md), then create it on the NAS once if missing: touch <dataset>/$NAS_MARKER"
   done < <(nas_sources)
 }
 
@@ -325,6 +325,30 @@ push_secrets() {
     log "$host: pushing $svc.env"
     ct_push "$vmid" "$RENDER_DIR/$host/$svc.env" "$SECRETS_DIR_IN_CT/$svc.env"
   done
+}
+
+# --- Admin SSH key -----------------------------------------------------------
+# The key isn't in Nix, so NixOS's own "nobody can log in" build check is off
+# (users.allowNoPasswordLogin in modules/base.nix). These two checks replace it:
+# no deploy finishes without the key rendered, pushed and installed.
+ADMIN_SSH_SVC="admin-ssh"                         # secrets/common/admin-ssh.env.tmpl
+ADMIN_KEYS_DIR_IN_CT="/var/lib/ssh-authorized-keys" # see modules/ssh.nix
+
+# require_admin_ssh_rendered <hostname>: die unless the admin key was rendered.
+require_admin_ssh_rendered() {
+  [[ " ${RENDERED[$1]:-} " == *" $ADMIN_SSH_SVC "* ]] \
+    || die "$1: $ADMIN_SSH_SVC.env was not rendered (is secrets/common/$ADMIN_SSH_SVC.env.tmpl missing?). Without it every SSH login is refused"
+}
+
+# install_admin_ssh <vmid>: run the admin-ssh unit and check that a key landed.
+# The restart is required: the template image has the identical unit, which
+# was skipped at its first boot (no env file yet), and `nixos-rebuild switch`
+# does not start a unit whose definition didn't change.
+install_admin_ssh() {
+  local vmid=$1
+  ct_exec "$vmid" "systemctl restart $ADMIN_SSH_SVC.service" >/dev/null 2>&1 || true
+  ct_exec "$vmid" "systemctl is-active --quiet $ADMIN_SSH_SVC.service \
+    && find $ADMIN_KEYS_DIR_IN_CT -maxdepth 1 -type f -size +0 | grep -q ."
 }
 
 # units_for_service <service>: systemd units that read <service>.env.

@@ -52,7 +52,7 @@ have expired by the next deploy. Instead, `deploy-lxc.sh` (after the rebuild) an
 headscale preauthkeys create --tags tag:services --expiration 10m
 ```
 
-The key is pushed to `/var/lib/secrets/tailscale.env`, used once, and the file is
+The key is pushed to `/var/lib/secrets/tailscale-authkey`, used once, and the file is
 deleted whether or not the join worked. If minting isn't possible, the script prints
 that command and asks for the key at a hidden prompt. A joined node keeps its
 identity in `/var/lib/tailscale`. Re-join or reprovision with

@@ -17,10 +17,13 @@ Each container runs one service, and everything lives in this flake.
   Service ports are opened on `tailscale0` only. No ping.
   SSH accepts keys only, for the admin user only. No root login, no passwords.
 - **Tailscale everywhere**: every host joins the Headscale tailnet with Tailscale SSH.
+  Tailscale SSH stays closed until Headscale has an SSH policy (see docs/deploy.md).
   OpenSSH stays available as the fallback.
 - **Auto-updates, except the primary service**: hosts rebuild nightly with the base
   `nixpkgs` moved to the latest stable commit. Each service's main package comes
   from its own `nixpkgs-<service>` input, which stays at the commit in `flake.lock`.
+  Hosts follow the `main` branch on GitHub, so anything merged there reaches every
+  host by the next nightly run.
 - **Reproducible**: flakes with every input locked. **Stable branch only** (`nixos-26.11`).
 
 ## Layout
@@ -31,11 +34,11 @@ site.nix             site-wide settings: admin user name, flake URL, time zone
 modules/             baseline every host imports
   lxc.nix            Proxmox LXC support
   base.nix           minimal profile, users, sudo, nix settings, pinned package sets
-  ssh.nix            hardened OpenSSH
+  ssh.nix            hardened OpenSSH; installs the admin key from Proton Pass at deploy
   firewall.nix       default-deny
   secrets.nix        /var/lib/secrets convention (paths only, never values)
   nas.nix            NAS bind-mount guard (apps refuse to start without the .nas marker)
-  tailscale.nix      Tailscale + Headscale login + Tailscale SSH
+  tailscale.nix      Tailscale client + Tailscale SSH (joining is done by the scripts)
   auto-upgrade.nix   nightly upgrade (base nixpkgs only)
 hosts/<name>/        one directory per server/service
   default.nix        NixOS config (nixosConfigurations.<name>)

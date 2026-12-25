@@ -27,6 +27,7 @@ main() {
 
   pass_login viewer
   render_secrets "$host"
+  require_admin_ssh_rendered "$host"
   push_secrets "$host" "$vmid"
 
   for svc in ${RENDERED[$host]}; do
@@ -35,6 +36,8 @@ main() {
       ct_exec "$vmid" "systemctl restart $unit" || die "restart of $unit failed (journalctl -u $unit)"
     done
   done
+  install_admin_ssh "$vmid" \
+    || die "the admin SSH key is not installed on $host (journalctl -u $ADMIN_SSH_SVC in the container). SSH logins will be refused until it is"
   log "done: rotated ${RENDERED[$host]} on $host (container $vmid)"
 }
 

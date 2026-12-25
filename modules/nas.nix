@@ -18,7 +18,11 @@ let
   marker = ".nas";
   guards = lib.foldlAttrs (
     acc: _: m:
-    acc ++ map (unit: { inherit unit; path = "${m.path}/${marker}"; }) m.units
+    acc
+    ++ map (unit: {
+      inherit unit;
+      path = "${m.path}/${marker}";
+    }) m.units
   ) [ ] config.site.nas;
 in
 {

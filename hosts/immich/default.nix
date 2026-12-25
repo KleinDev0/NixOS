@@ -6,7 +6,8 @@
 # container's own disk; only media lives on the NAS.
 #
 # NAS: dataset data/immich -> /mnt/nas/immich -> /var/lib/immich (read-write).
-# On the NAS the dataset must be owned by 102001:102001 (uid 2001 + 100000), mode 0700.
+# On the NAS: owned by 102001:102001 (uid 2001 + 100000), mode 0700, and the NFS
+# share set to Mapall 102001/102001 (docs/deploy.md explains why it's required).
 { config, ... }:
 {
   services.immich = {
