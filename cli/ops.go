@@ -31,7 +31,7 @@ func (a *App) cmdRotate(args []string) error {
 		if !isTerminal() {
 			return usageErr("rotate <host>")
 		}
-		if host, err = a.chooseDeployed(cl, "Push secrets again to which container?", nil); err != nil || host == "" {
+		if host, err = a.chooseDeployed(cl, "Which container should get its secrets sent again?", nil); err != nil || host == "" {
 			return err
 		}
 	}
@@ -55,7 +55,7 @@ func (a *App) cmdRotate(args []string) error {
 		svcs = append(svcs, t.Service)
 	}
 	if isTerminal() && len(args) == 0 {
-		if !confirm(fmt.Sprintf("  Render %s from Proton Pass, push into %s and restart those services?", strings.Join(svcs, ", "), host)) {
+		if !confirm(fmt.Sprintf("  Fetch the secrets for %s from Proton Pass, send them to %s and restart those services?", strings.Join(svcs, ", "), host)) {
 			logf("cancelled")
 			return nil
 		}
@@ -122,16 +122,16 @@ func (a *App) cmdStatus(args []string) error {
 		}
 		fmt.Fprintf(os.Stderr, "  %s (%s%s)", n.Name, s, e)
 	}
-	fmt.Fprintf(os.Stderr, "\n\n    %-12s %-6s %-10s %s\n", "Host", "CT", "Node", "State")
+	fmt.Fprintf(os.Stderr, "\n\n    %-12s %-10s %-10s %s\n", "Host", "Container", "Node", "State")
 	for _, h := range hosts {
 		ct, ok, err := cl.find(h)
 		switch {
 		case err != nil:
 			fmt.Fprintf(os.Stderr, "    %-12s %s\n", h, err)
 		case !ok:
-			fmt.Fprintf(os.Stderr, "    %-12s %-6s %-10s %s\n", h, "-", "-", "not deployed")
+			fmt.Fprintf(os.Stderr, "    %-12s %-10s %-10s %s\n", h, "-", "-", "not deployed")
 		default:
-			fmt.Fprintf(os.Stderr, "    %-12s %-6s %-10s %s\n", h, ct.VMID, ct.Node, ct.Status)
+			fmt.Fprintf(os.Stderr, "    %-12s %-10s %-10s %s\n", h, ct.VMID, ct.Node, ct.Status)
 		}
 	}
 	fmt.Fprintln(os.Stderr)
@@ -154,6 +154,7 @@ func nasPayload(check bool, cfg *Config, apps []string) string {
 	head := fmt.Sprintf("set -euo pipefail\ncheck=%s\nroot=%s\nmarker=%s\nwhat=%s\nopts=%s\napps=(%s)\n",
 		chk, shq(nasRoot), shq(nasMarker), shq(cfg.NASServer+":"+cfg.NASExportBase), shq(cfg.NFSOptions), strings.Join(q, " "))
 	return head + `units=()
+changed=()
 if [[ $check == 0 ]]; then
   command -v mount.nfs >/dev/null || { echo "  mount.nfs missing on $(hostname -s): apt install nfs-common" >&2; exit 1; }
   install -d -m 0755 "$root"
@@ -161,7 +162,7 @@ if [[ $check == 0 ]]; then
     where="$root/$app"
     unit=$(systemd-escape -p --suffix=mount "$where")
     install -d -m 0755 "$where"
-    cat >"/etc/systemd/system/$unit" <<UNIT
+    cat >"/etc/systemd/system/$unit.new" <<UNIT
 # Managed by nixos-configs (nixlxc nas). Re-run it instead of editing.
 [Unit]
 Description=NAS dataset $app
@@ -181,12 +182,27 @@ TimeoutSec=30
 [Install]
 WantedBy=remote-fs.target
 UNIT
+    # Remember which units changed (e.g. a new NAS address), so a mount that is
+    # already up gets remounted with the new settings. A plain start won't.
+    if cmp -s "/etc/systemd/system/$unit.new" "/etc/systemd/system/$unit"; then
+      rm -f "/etc/systemd/system/$unit.new"
+    else
+      mv -f "/etc/systemd/system/$unit.new" "/etc/systemd/system/$unit"
+      changed+=("$unit")
+    fi
     units+=("$unit")
   done
   systemctl daemon-reload
   for unit in "${units[@]}"; do
     systemctl enable "$unit" >/dev/null 2>&1 || true
-    systemctl start "$unit" 2>/dev/null || true
+    if [[ " ${changed[*]-} " == *" $unit "* ]] && systemctl is-active --quiet "$unit"; then
+      # Unmount + mount with the new unit. Fails (and says so) if a running
+      # container holds it: stop that container first, then re-run.
+      systemctl restart "$unit" 2>/dev/null \
+        || echo "    $unit: changed but still in use with the OLD settings. Stop the container using it, then re-run" >&2
+    else
+      systemctl start "$unit" 2>/dev/null || true
+    fi
   done
 fi
 for app in "${apps[@]}"; do
@@ -227,7 +243,7 @@ func (a *App) cmdNAS(args []string) error {
 		if !isTerminal() {
 			return fmt.Errorf("NAS_SERVER / NAS_EXPORT_BASE are not set (run nixlxc setup)")
 		}
-		logf("the NAS address isn't set yet")
+		logf("the NAS address isn't set yet, so let's add it to your settings")
 		if err := a.cmdSetup(nil); err != nil {
 			return err
 		}
@@ -262,7 +278,7 @@ func (a *App) cmdNAS(args []string) error {
 	logf("from: %s:%s/<app>, options %s", cfg.NASServer, cfg.NASExportBase, cfg.NFSOptions)
 	logf("nodes: %s%s", strings.Join(online, " "), mode)
 	if !check && isTerminal() && len(args) == 0 {
-		fmt.Fprintf(os.Stderr, "\n  This writes a systemd .mount unit per dataset to /etc/systemd/system on\n  every online node, enables and starts it. Safe to repeat.\n\n")
+		fmt.Fprintf(os.Stderr, "\n  This writes one systemd mount unit per dataset to /etc/systemd/system on\n  every online node, then enables and starts it. It's safe to run again.\n\n")
 		if !confirm("  Install and mount on " + strings.Join(online, ", ") + "?") {
 			logf("cancelled")
 			return nil
@@ -283,18 +299,48 @@ func (a *App) cmdNAS(args []string) error {
 
 // --- setup ----------------------------------------------------------------------
 
+// hostFromURL: the host of a pasted web address ("https://nas.lan:8443/ui"
+// gives "nas.lan"). nixlxc only speaks SSH and NFS, so the scheme, port and
+// path of a web interface mean nothing to it. ok is false for anything that
+// isn't an http(s) URL.
+func hostFromURL(v string) (host string, ok bool) {
+	low := strings.ToLower(v)
+	switch {
+	case strings.HasPrefix(low, "https://"):
+		v = v[len("https://"):]
+	case strings.HasPrefix(low, "http://"):
+		v = v[len("http://"):]
+	default:
+		return "", false
+	}
+	v, _, _ = strings.Cut(v, "/")
+	if strings.HasPrefix(v, "[") { // [IPv6]:port
+		if end := strings.Index(v, "]"); end > 0 {
+			return v[1:end], true
+		}
+	}
+	if strings.Count(v, ":") == 1 {
+		v, _, _ = strings.Cut(v, ":")
+	}
+	return v, true
+}
+
 func askValue(label, help, current string, valid func(string) bool, optional bool) (string, error) {
 	fmt.Fprintf(os.Stderr, "\n  %s\n%s", label, help)
 	for {
-		def := ""
+		prompt := "  Value: "
 		if current != "" {
-			def = " [" + current + "]"
+			prompt = "  Value (press Enter to keep " + current + "): "
 		} else if optional {
-			def = " [Enter = skip]"
+			prompt = "  Value (press Enter to skip): "
 		}
-		v, err := readLine("  > " + def + " ")
+		v, err := readLine(prompt)
 		if err != nil {
 			return "", err
+		}
+		if h, ok := hostFromURL(v); ok {
+			fmt.Fprintf(os.Stderr, "  That's a web address. Only the host is needed here, so using: %s\n", h)
+			v = h
 		}
 		if v == "" {
 			v = current
@@ -305,7 +351,7 @@ func askValue(label, help, current string, valid func(string) bool, optional boo
 		if v != "" && valid(v) {
 			return v, nil
 		}
-		fmt.Fprintln(os.Stderr, "  That doesn't look right, try again.")
+		fmt.Fprintln(os.Stderr, "  That doesn't look like a valid value. Please try again.")
 	}
 }
 
@@ -329,36 +375,40 @@ func (a *App) cmdSetup(args []string) error {
 		cur = &Config{NFSOptions: defaultNFSOptions}
 	}
 	fmt.Fprintf(os.Stderr, `
-  Your settings, stored only on this machine in
-    %s  (mode 0600, not part of the repo)
-  Enter keeps the value in [brackets].
+  Let's go through your settings. They're stored only on this machine, in
+    %s
+  and are never part of the repo.
 `, p)
 	c := *cur
 	c.PVEHost, err = askValue("Proxmox entry node",
-		"    The node nixlxc connects to as root over SSH (a host name, address, or a\n"+
-			"    Host alias from ~/.ssh/config). Other nodes are reached through it\n"+
-			"    (ssh -J), using the cluster's own node names.\n",
+		"    This is the node nixlxc connects to, as root over SSH. Give its host name\n"+
+			"    or address (a Host alias from ~/.ssh/config works too). The other nodes\n"+
+			"    are reached through it, by their cluster node names.\n"+
+			"    You don't need an SSH key: without one, ssh asks for the root password.\n",
 		cur.PVEHost, validSSHTarget, false)
 	if err != nil {
 		return err
 	}
-	c.NASServer, err = askValue("NAS address (optional, for NAS-backed apps)",
-		"    The NAS's LAN address or local DNS name, not MagicDNS: Headscale runs in\n"+
-			"    this cluster, so storage over the tailnet would depend on it.\n",
+	c.NASServer, err = askValue("NAS address (optional, only needed for apps that store data on the NAS)",
+		"    Use the NAS's LAN address or local DNS name, without http:// or https://.\n"+
+			"    It's used for NFS mounts only. Don't use its tailnet name: Headscale runs\n"+
+			"    in this cluster, so storage would then depend on it being up.\n",
 		cur.NASServer, validNASServer, true)
 	if err != nil {
 		return err
 	}
 	if c.NASServer != "" {
 		c.NASExportBase, err = askValue("NAS export base path",
-			"    The NFS path of the parent dataset holding one child dataset per app,\n"+
-				"    e.g. /mnt/<pool>/data (apps are mounted from <this>/<app>).\n",
+			"    This is the NFS path of the parent dataset, which holds one child dataset\n"+
+				"    per app. For example /mnt/<pool>/data, so that an app is mounted from\n"+
+				"    /mnt/<pool>/data/<app>.\n",
 			cur.NASExportBase, validNASExport, false)
 		if err != nil {
 			return err
 		}
 		c.NFSOptions, err = askValue("NFS mount options",
-			"    Used for every NAS mount unit.\n",
+			"    These apply to every NAS mount. The default is fine unless you know you\n"+
+				"    need something else.\n",
 			cur.NFSOptions, validNFSOptions, false)
 		if err != nil {
 			return err
@@ -366,9 +416,9 @@ func (a *App) cmdSetup(args []string) error {
 	} else {
 		c.NASExportBase = ""
 	}
-	fmt.Fprintf(os.Stderr, "\n%s\n", indent(string(c.render()), "    "))
+	fmt.Fprintf(os.Stderr, "\n  This is what will be saved:\n\n%s\n\n", indent(string(c.render()), "    "))
 	if !confirm("  Save these settings?") {
-		logf("not saved")
+		logf("nothing was saved")
 		return nil
 	}
 	path, err := saveConfig(&c)
@@ -377,7 +427,7 @@ func (a *App) cmdSetup(args []string) error {
 	}
 	logf("saved %s", path)
 	a.cfg, a.cl = &c, nil
-	if confirm("  Test the SSH connection to the entry node now?") {
+	if confirm("  Test the SSH connection to the cluster now?") {
 		cl, err := a.cluster()
 		if err != nil {
 			return err
