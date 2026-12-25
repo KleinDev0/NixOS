@@ -115,6 +115,10 @@ func writeJSON(p string, v any) {
 
 // --- ssh --------------------------------------------------------------------
 
+// reProxy: other nodes are reached through the entry node's control master
+// (never prompting, %C escaped for ProxyCommand's own token expansion).
+var reProxy = regexp.MustCompile(`^ssh -o BatchMode=yes .*-o ControlPath=\S+/cm-%%C -o ControlMaster=no -W %h:%p (root@\S+)$`)
+
 func ssh(args []string) int {
 	var opts []string
 	jump, dest, ctl := "", "", ""
@@ -151,8 +155,26 @@ loop:
 		rest = rest[1:]
 	}
 	joined := strings.Join(opts, "\n")
-	if !strings.Contains(joined, "BatchMode=yes") {
+	// Only the control master may prompt (for a password or a host key);
+	// everything that rides on it must not.
+	batch := false
+	for _, o := range opts {
+		batch = batch || o == "BatchMode=yes"
+	}
+	if !master && !batch {
 		return die("ssh without BatchMode=yes")
+	}
+	if master && batch {
+		return die("control master with BatchMode=yes on a terminal: it could not ask for a password")
+	}
+	for _, o := range opts {
+		if p, ok := strings.CutPrefix(o, "ProxyCommand="); ok {
+			m := reProxy.FindStringSubmatch(p)
+			if m == nil {
+				return die("unexpected ProxyCommand: %s", p)
+			}
+			jump = m[1]
+		}
 	}
 	if strings.Contains(strings.ToLower(joined), "stricthostkeychecking=no") || strings.Contains(joined, "UserKnownHostsFile=/dev/null") {
 		return die("ssh with host key checking disabled")

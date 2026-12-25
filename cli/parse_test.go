@@ -455,3 +455,23 @@ func TestTokenHelp(t *testing.T) {
 		t.Errorf("editor help:\n%s", e)
 	}
 }
+
+func TestHostFromURL(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://nas.lan":             "nas.lan",
+		"HTTPS://nas.lan/":            "nas.lan",
+		"https://nas.lan:8443/ui/#x":  "nas.lan",
+		"http://192.0.2.5:8006":       "192.0.2.5",
+		"https://[2001:db8::5]:443/a": "2001:db8::5",
+		"https://2001:db8::5":         "2001:db8::5",
+	} {
+		if got, ok := hostFromURL(in); !ok || got != want {
+			t.Errorf("hostFromURL(%q) = %q, %v; want %q", in, got, ok, want)
+		}
+	}
+	for _, in := range []string{"", "nas.lan", "192.0.2.5", "/mnt/tank/data", "nfsvers=4,hard", "httpserver"} {
+		if got, ok := hostFromURL(in); ok {
+			t.Errorf("hostFromURL(%q) = %q, true; want not a URL", in, got)
+		}
+	}
+}

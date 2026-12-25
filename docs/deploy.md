@@ -38,15 +38,23 @@ Secret inventory: [SECRETS.md](../SECRETS.md).
 
 ### Proxmox requirements
 
-- Root SSH from the dev box to one node (your **entry node**). Put your public
-  key in `/root/.ssh/authorized_keys` on it (Proxmox keeps that file
-  cluster-wide). Other nodes are reached **through** the entry node with
-  `ssh -J`, by their cluster node names, so they also need to accept that key
-  (the cluster-wide file covers it) and the entry node must resolve their names.
-- Host keys are checked as usual. The first time, `nixlxc` stops and tells you
-  to run `ssh root@<entry>` (and `ssh -J root@<entry> root@<node>` for the
-  others) once, so you can compare the fingerprint and accept it. It never
-  turns host key checking off.
+- Root SSH from the dev box to one node (your **entry node**). You don't need
+  an SSH key: `ssh` asks for the node's root password, once per node per run,
+  and every later command reuses that connection. The password is typed into
+  `ssh` itself, so `nixlxc` never sees or stores it. This needs
+  `PermitRootLogin yes` on the nodes, which is Proxmox's default. If your
+  public key is in `/root/.ssh/authorized_keys` (Proxmox keeps that file
+  cluster-wide), `ssh` uses it and doesn't ask.
+- Other nodes are reached **through** the entry node's open connection, by
+  their cluster node names, so the entry node must resolve those names. Each
+  one asks for its own root password the first time it's used in a run.
+- Without a terminal (scripts, cron) nothing can be asked, so only key logins
+  work there.
+- Host keys are checked as usual. The first time you connect to a node, `ssh`
+  shows its fingerprint and asks whether to trust it. Compare it with the
+  node's (Proxmox UI > node > Shell:
+  `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`) before answering yes.
+  `nixlxc` never turns host key checking off.
 - Proxmox VE with `devN` passthrough for containers (`pct create --dev0`). Proxmox
   added this in 8.1, as far as I know. On older versions, add `/dev/net/tun` by hand
   with `lxc.cgroup2.devices.allow` / `lxc.mount.entry`.
@@ -66,7 +74,7 @@ setup for you. The file is `KEY=VALUE`, parsed, never sourced:
 
 ```sh
 PVE_HOST=<entry node: host name, address or ~/.ssh/config alias>
-NAS_SERVER=<NAS LAN address or local DNS name>     # optional
+NAS_SERVER=<NAS LAN address or local DNS name>     # optional; a bare host, no https://
 NAS_EXPORT_BASE=/mnt/<pool>/data                   # the "data" parent dataset
 NFS_OPTIONS=nfsvers=4,hard,noatime                 # default
 ```
@@ -269,16 +277,17 @@ nixlxc            # then: Deploy
 ```
 
 ```
-  Deployable hosts (status across the whole cluster):
+  Which hosts would you like to deploy? (Hosts that are already deployed can't be picked.)
 
-    -    headscale  deployed: CT 100 on pve2 (running)
+    -    headscale  deployed as container 100 on pve2 (running)
     1)   immich     not deployed
     2)   music      not deployed
 
-  Deploy which? (numbers like 1 3 or 1-3, a = all, Enter = back, q = quit):
+  You can pick several, like "1 3" or "1-3", or type "a" for all of them.
+  Enter your choice, press Enter to go back, or q to quit:
 ```
 
-Then it asks which node to create them on (Enter = your entry node).
+Then it asks which node to create them on (pressing Enter picks your entry node).
 `nixlxc deploy immich` deploys on the entry node, `--node <node>` picks another.
 
 nixlxc:
@@ -416,7 +425,7 @@ pct migrate <vmid> <target-node> --restart     # or Migrate in the UI
   on every node). The container stays on the tailnet under the same name.
 - **nixlxc follows it:** `status` and `deploy` show it as deployed on its new node
   and won't deploy it again, and `rotate` / `join` find it wherever it is. They
-  reach other nodes through the entry node (`ssh -J`).
+  reach other nodes through the entry node's SSH connection.
 - **The target node needs:** the same bridge (`vmbr0`, or `BRIDGE` in `container.conf`)
   and `/dev/net/tun`. Both are standard.
 - **HA** (automatic restart on another node after a failure) additionally needs

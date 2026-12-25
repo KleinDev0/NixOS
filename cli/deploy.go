@@ -213,7 +213,7 @@ func (a *App) statusLine(cl *Cluster, host string) (string, bool, error) {
 	if err != nil || !ok {
 		return "", ok, err
 	}
-	return fmt.Sprintf("deployed: CT %s on %s (%s)", ct.VMID, ct.Node, ct.Status), true, nil
+	return fmt.Sprintf("deployed as container %s on %s (%s)", ct.VMID, ct.Node, ct.Status), true, nil
 }
 
 // chooseHostsToDeploy: every deployable host and its status across the
@@ -241,10 +241,10 @@ func (a *App) chooseHostsToDeploy(cl *Cluster) ([]string, error) {
 	}
 	if open == 0 {
 		printList(items)
-		logf("everything is already deployed, nothing to do")
+		logf("everything is already deployed, so there's nothing to do")
 		return nil, nil
 	}
-	sel, err := pickMany("Deployable hosts (status across the whole cluster):", items, "Deploy which?")
+	sel, err := pickMany("Which hosts would you like to deploy? (Hosts that are already deployed can't be picked.)", items)
 	if err != nil || sel == nil {
 		return nil, err
 	}
@@ -264,7 +264,7 @@ func (a *App) chooseNode(cl *Cluster, nodes []Node) (string, error) {
 			d = "offline"
 		}
 		if n.Name == cl.entryNode {
-			d += ", your entry node (default)"
+			d += ", your entry node"
 		}
 		items = append(items, item{label: n.Name, detail: d, disabled: !n.Online})
 		names = append(names, n.Name)
@@ -272,8 +272,8 @@ func (a *App) chooseNode(cl *Cluster, nodes []Node) (string, error) {
 	if len(names) == 1 {
 		return names[0], nil
 	}
-	fmt.Fprintf(os.Stderr, "\n  Containers can be migrated later; the node only decides where they start.\n")
-	i, err := pickOne("Create the containers on which node?", items, "Node (Enter = "+cl.entryNode+")")
+	fmt.Fprintf(os.Stderr, "\n  You can migrate containers later, so this only decides where they start out.\n")
+	i, err := pickOne("Which node should the containers be created on?", items, "use "+cl.entryNode)
 	if err != nil {
 		return "", err
 	}
@@ -341,7 +341,7 @@ func (a *App) cmdDeploy(args []string) error {
 				return err
 			}
 			if deployed {
-				logf("%s is already %s, skipping", h, st)
+				logf("%s is already %s, so it's skipped", h, st)
 				continue
 			}
 			if !contains(wanted, h) {
@@ -407,7 +407,7 @@ func (a *App) cmdDeploy(args []string) error {
 		}
 	}
 
-	fmt.Fprintln(os.Stderr)
+	fmt.Fprintf(os.Stderr, "\n  Everything checks out. This is what will be created on %s:\n\n", node)
 	for _, h := range ordered {
 		c := confs[h]
 		fmt.Fprintf(os.Stderr, "    %-12s %s cores, %s MiB RAM, %s GiB disk on %s", h, c["CORES"], c["MEMORY"], c["DISK"], c["STORAGE"])
@@ -440,7 +440,7 @@ func (a *App) cmdDeploy(args []string) error {
 			}
 		}
 	} else {
-		logf("no secret templates for the selected hosts, so no Proton Pass login needed")
+		logf("the selected hosts have no secret templates, so no Proton Pass login is needed")
 		p = &PassSession{rendered: map[string][]string{}}
 	}
 
@@ -461,7 +461,7 @@ func (a *App) deployOne(cl *Cluster, p *PassSession, src rebuildSource, node, ho
 	if ct, ok, err := cl.find(host); err != nil {
 		return err
 	} else if ok {
-		return fmt.Errorf("%s now exists as CT %s on %s. Not creating a duplicate. Re-run to deploy the rest", host, ct.VMID, ct.Node)
+		return fmt.Errorf("%s now exists as container %s on %s, so a second one was not created. Run this again to deploy the rest", host, ct.VMID, ct.Node)
 	}
 	out, err := cl.output(node, "pvesh get /cluster/nextid")
 	if err != nil {

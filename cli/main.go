@@ -32,6 +32,9 @@ Run it with no arguments for the guided menu. Every step also works directly:
 Your settings (Proxmox entry node, NAS address) live in
   ${XDG_CONFIG_HOME:-~/.config}/nixlxc/config
 on this machine, never in the repo. See docs/deploy.md.
+
+nixlxc connects to Proxmox as root over SSH. If you have no SSH key set up,
+ssh asks for the root password, once per node per run.
 `
 
 type usageError string
@@ -60,9 +63,9 @@ func (a *App) config() (*Config, error) {
 	if c == nil || c.PVEHost == "" {
 		p, _ := configPath()
 		if !isTerminal() {
-			return nil, fmt.Errorf("no settings yet (%s). Run: nixlxc setup", p)
+			return nil, fmt.Errorf("there are no settings yet (%s). Run: nixlxc setup", p)
 		}
-		logf("no settings yet: let's create them (once)")
+		logf("There are no settings yet, so let's create them. You only need to do this once.")
 		if err := a.cmdSetup(nil); err != nil {
 			return nil, err
 		}
@@ -116,7 +119,7 @@ func realMain(args []string) int {
 		fmt.Fprintln(os.Stderr, uerr.Error())
 		return 2
 	}
-	fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
+	fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 	return 1
 }
 
@@ -165,30 +168,30 @@ type menuEntry struct {
 }
 
 var mainMenuEntries = []menuEntry{
-	{"status", "Status", "what is deployed where, across the cluster"},
-	{"deploy", "Deploy", "create containers for hosts that aren't deployed yet"},
-	{"secrets", "Secrets", "check or fill in the Proton Pass items the hosts need"},
-	{"rotate", "Rotate secrets", "push changed secrets into a running container"},
-	{"join", "Tailnet join", "join (or re-join) a container to Headscale"},
-	{"nas", "NAS mounts", "mount the NAS datasets on every node, or check them"},
-	{"setup", "Settings", "your Proxmox entry node and NAS address (local only)"},
+	{"status", "Status", "See which hosts are deployed, and on which node"},
+	{"deploy", "Deploy", "Create containers for hosts that aren't deployed yet"},
+	{"secrets", "Secrets", "Check or fill in the Proton Pass items your hosts need"},
+	{"rotate", "Rotate secrets", "Send updated secrets to a running container"},
+	{"join", "Join the tailnet", "Connect a container to Headscale, or reconnect it"},
+	{"nas", "NAS mounts", "Mount the NAS datasets on every node, or check them"},
+	{"setup", "Settings", "Your Proxmox entry node and NAS address (kept on this machine)"},
 }
 
 func (a *App) mainMenu() error {
 	if !isTerminal() {
 		fmt.Fprint(os.Stderr, usageText)
-		return errors.New("no terminal for the menu: use a subcommand")
+		return errors.New("the menu needs an interactive terminal. Use one of the subcommands above instead")
 	}
-	fmt.Fprintf(os.Stderr, "\n  nixlxc: NixOS LXC containers on Proxmox\n  repo: %s\n", a.repo.Root)
+	fmt.Fprintf(os.Stderr, "\n  nixlxc manages this repo's NixOS containers on Proxmox.\n  Repo: %s\n", a.repo.Root)
 	if c, err := loadConfig(); err == nil && c == nil {
-		fmt.Fprintf(os.Stderr, "\n  First run: no settings yet. Choose Settings, or any action to be guided.\n")
+		fmt.Fprintf(os.Stderr, "\n  This looks like your first run, so there are no settings yet.\n  Pick Settings, or pick any action and you'll be taken through setup first.\n")
 	}
 	for {
 		var items []item
 		for _, e := range mainMenuEntries {
 			items = append(items, item{label: e.label, detail: e.detail})
 		}
-		i, err := pickOne("What do you want to do?", items, "Choose")
+		i, err := pickOne("What would you like to do?", items, "")
 		if err != nil || i < 0 {
 			if errors.Is(err, errQuit) || i < 0 {
 				return nil
@@ -198,10 +201,10 @@ func (a *App) mainMenu() error {
 		e := mainMenuEntries[i]
 		var args []string
 		if e.cmd == "nas" {
-			j, err := pickOne("NAS mounts", []item{
-				{label: "Check", detail: "report what's mounted on each node (changes nothing)"},
-				{label: "Install / repair", detail: "write and start the mount units on every online node"},
-			}, "Choose")
+			j, err := pickOne("What would you like to do with the NAS mounts?", []item{
+				{label: "Check", detail: "Show what's mounted on each node. Changes nothing"},
+				{label: "Install or repair", detail: "Set up and start the mounts on every online node"},
+			}, "go back")
 			if err != nil {
 				return nil
 			}
@@ -220,9 +223,9 @@ func (a *App) mainMenu() error {
 			return nil
 		case errors.As(err, &code):
 		default:
-			fmt.Fprintf(os.Stderr, "\nERROR: %v\n", err)
+			fmt.Fprintf(os.Stderr, "\nError: %v\n", err)
 		}
-		if _, err := readLine("\n  Enter = back to the menu "); err != nil {
+		if _, err := readLine("\n  Press Enter to return to the menu. "); err != nil {
 			return nil
 		}
 	}

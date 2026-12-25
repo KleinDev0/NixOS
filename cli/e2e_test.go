@@ -397,7 +397,7 @@ func TestE2E(t *testing.T) {
 		}
 		out := s.output()
 		mustContain(t, out, "pve1 (online, entry)", "pve2 (online)", "pve3 (OFFLINE)")
-		mustContain(t, out, "headscale    100    pve2       running", "immich       -      -          not deployed", "music        -      -          not deployed")
+		mustContain(t, out, "headscale    100        pve2       running", "immich       -          -          not deployed", "music        -          -          not deployed")
 		e.afterRun(s)
 	})
 
@@ -407,7 +407,7 @@ func TestE2E(t *testing.T) {
 		if c := s.wait(); c != 1 {
 			t.Fatalf("exit %d", c)
 		}
-		mustContain(t, s.output(), "is not known yet", "ssh root@pve-entry")
+		mustContain(t, s.output(), "was not accepted, so nothing was sent to it", "ssh root@pve-entry")
 		e.afterRun(s)
 	})
 
@@ -417,7 +417,7 @@ func TestE2E(t *testing.T) {
 		if c := s.wait(); c != 0 {
 			t.Fatalf("exit %d\n%s", c, s.output())
 		}
-		mustContain(t, s.output(), "headscale is already deployed: CT 100 on pve2 (running), skipping", "nothing to deploy")
+		mustContain(t, s.output(), "headscale is already deployed as container 100 on pve2 (running), so it's skipped", "nothing to deploy")
 		e.afterRun(s)
 	})
 
@@ -503,7 +503,7 @@ func TestE2E(t *testing.T) {
 			t.Fatalf("exit %d\n%s", c, s.output())
 		}
 		out := s.output()
-		mustContain(t, out, "PassCLI/headscale-newt", "PassCLI/admin-ssh", "issues found")
+		mustContain(t, out, "PassCLI/headscale-newt", "PassCLI/admin-ssh", "some items need attention")
 		mustContain(t, lineWith(out, "NEWT_SECRET"), "missing or empty")
 		mustContain(t, lineWith(out, "NEWT_ID"), "OK")
 		mustContain(t, lineWith(out, "HEADSCALE_DNS_BASE_DOMAIN"), "OK")
@@ -517,9 +517,9 @@ func TestE2E(t *testing.T) {
 		s.expect("(hidden):")
 		s.sendHidden(e2eEditor)
 		s.expect("Get it: Same Pangolin screen")
-		s.expect("NEWT_SECRET, hidden:")
+		s.expect("NEWT_SECRET (hidden):")
 		s.sendHidden(e2eNewtSec)
-		s.expect("NEWT_SECRET again:")
+		s.expect("NEWT_SECRET once more, to confirm (hidden):")
 		s.sendHidden(e2eNewtSec)
 		s.expect("PERMANENTLY deleted. [y/N]")
 		s.send("y")
@@ -547,7 +547,8 @@ func TestE2E(t *testing.T) {
 		s := e.start(nil, "secrets", "update", "music", "navidrome")
 		s.expect("(hidden):")
 		s.sendHidden(e2eEditor)
-		s.expect(":gen = random 32 bytes (base64), Enter = keep current), hidden:")
+		s.expect("Type :gen to have a random value generated")
+		s.expect("Press Enter to keep the current value.")
 		s.sendHidden(":gen")
 		s.expect("generated")
 		s.expect("[y/N]")
@@ -635,27 +636,27 @@ func TestE2E(t *testing.T) {
 	t.Run("guided menu", func(t *testing.T) {
 		e.t = t
 		s := e.start(nil)
-		s.expect("Choose (number, Enter = back, q = quit):")
+		s.expect("Enter a number, or q to quit:")
 		s.send("1")
-		s.expect("Enter = back to the menu")
+		s.expect("Press Enter to return to the menu.")
 		s.send("")
-		s.expect("Choose (number, Enter = back, q = quit):")
+		s.expect("Enter a number, or q to quit:")
 		s.send("2")
-		s.expect("everything is already deployed, nothing to do")
-		s.expect("Enter = back to the menu")
+		s.expect("everything is already deployed, so there's nothing to do")
+		s.expect("Press Enter to return to the menu.")
 		s.send("")
-		s.expect("Choose (number, Enter = back, q = quit):")
+		s.expect("Enter a number, or q to quit:")
 		s.send("3")
-		s.expect("Which (number")
+		s.expect("Enter a number, press Enter to go back, or q to quit:")
 		s.send("4") // music
-		s.expect("Choose (number")
+		s.expect("Enter a number, press Enter to go back, or q to quit:")
 		s.send("1") // check only
 		s.expect("(hidden):")
 		s.sendHidden(e2eViewer)
 		s.expect("all items OK")
-		s.expect("Enter = back to the menu")
+		s.expect("Press Enter to return to the menu.")
 		s.send("")
-		s.expect("Choose (number, Enter = back, q = quit):")
+		s.expect("Enter a number, or q to quit:")
 		s.send("q")
 		if c := s.wait(); c != 0 {
 			t.Fatalf("exit %d\n%s", c, s.output())

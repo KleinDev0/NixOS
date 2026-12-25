@@ -154,19 +154,14 @@ func promptValue(f Field, current string) (value, kind string, err error) {
 	if f.GetIt != "" {
 		fmt.Fprintf(os.Stderr, "    Get it: %s\n", f.GetIt)
 	}
-	var hints []string
 	if f.Gen != "" {
-		hints = append(hints, ":gen = random 32 bytes (base64)")
+		fmt.Fprintln(os.Stderr, "    Type :gen to have a random value generated for you (32 bytes, base64).")
 	}
 	if current != "" {
-		hints = append(hints, "Enter = keep current")
-	}
-	hint := ""
-	if len(hints) > 0 {
-		hint = " (" + strings.Join(hints, ", ") + ")"
+		fmt.Fprintln(os.Stderr, "    Press Enter to keep the current value.")
 	}
 	for {
-		a, err := readHidden(fmt.Sprintf("  %s%s, hidden: ", f.Name, hint))
+		a, err := readHidden(fmt.Sprintf("  %s (hidden): ", f.Name))
 		if err != nil {
 			return "", "", err
 		}
@@ -176,19 +171,19 @@ func promptValue(f Field, current string) (value, kind string, err error) {
 		case s == "" && current != "":
 			return current, "kept", nil
 		case s == "":
-			fmt.Fprintln(os.Stderr, "  empty values are not allowed")
+			fmt.Fprintln(os.Stderr, "  This one needs a value. Please enter it.")
 			continue
 		case s == ":gen" && f.Gen != "":
 			v, err := generate(f.Gen)
 			return v, "generated", err
 		case s == ":gen":
-			fmt.Fprintln(os.Stderr, "  this value can't be generated here (see 'Get it' above)")
+			fmt.Fprintln(os.Stderr, "  This value can't be generated here. See \"Get it\" above for where it comes from.")
 			continue
 		case strings.ContainsAny(s, "\r\n"):
-			fmt.Fprintln(os.Stderr, "  line breaks are not allowed")
+			fmt.Fprintln(os.Stderr, "  A value can't contain line breaks. Please try again.")
 			continue
 		}
-		b, err := readHidden(fmt.Sprintf("  %s again: ", f.Name))
+		b, err := readHidden(fmt.Sprintf("  %s once more, to confirm (hidden): ", f.Name))
 		if err != nil {
 			return "", "", err
 		}
@@ -197,7 +192,7 @@ func promptValue(f Field, current string) (value, kind string, err error) {
 		if same {
 			return s, "entered", nil
 		}
-		fmt.Fprintln(os.Stderr, "  values didn't match, try again")
+		fmt.Fprintln(os.Stderr, "  Those two didn't match. Let's try that one again.")
 	}
 }
 
@@ -224,7 +219,7 @@ func writeItem(p *PassSession, a *itemAudit, ask map[string]bool) error {
 		return nil
 	}
 	fmt.Fprintln(os.Stderr)
-	logf("%s: enter values", ref)
+	logf("%s: please enter the values below", ref)
 	newVals := map[string]string{}
 	kinds := map[string]string{}
 	changed := false
@@ -324,7 +319,7 @@ func chooseTarget(r *Repo, title string) (string, error) {
 	}
 	var items []item
 	var keys []string
-	items = append(items, item{label: "common", detail: "shared by every host (your admin SSH key)"})
+	items = append(items, item{label: "common", detail: "Shared by every host (your admin SSH key)"})
 	keys = append(keys, commonTarget)
 	for _, h := range hosts {
 		ts, err := r.HostTemplates(h)
@@ -337,16 +332,16 @@ func chooseTarget(r *Repo, title string) (string, error) {
 				svcs = append(svcs, t.Service)
 			}
 		}
-		d := "no secrets of its own (only the shared ones)"
+		d := "Only the shared secrets, none of its own"
 		if len(svcs) > 0 {
-			d = "its own: " + strings.Join(svcs, ", ") + " (plus the shared ones)"
+			d = "Its own (" + strings.Join(svcs, ", ") + ") plus the shared ones"
 		}
 		items = append(items, item{label: h, detail: d})
 		keys = append(keys, h)
 	}
-	items = append(items, item{label: "everything", detail: "every item any host uses"})
+	items = append(items, item{label: "everything", detail: "Every secret that any host uses"})
 	keys = append(keys, allTarget)
-	i, err := pickOne(title, items, "Which")
+	i, err := pickOne(title, items, "go back")
 	if err != nil || i < 0 {
 		return "", err
 	}
@@ -377,7 +372,7 @@ func (a *App) cmdSecrets(args []string) error {
 			return usageErr("secrets audit|fix|update <host|common|all>")
 		}
 		guided = true
-		t, err := chooseTarget(a.repo, "Which secrets? (every item and field comes from secrets/*/*.env.tmpl)")
+		t, err := chooseTarget(a.repo, "Which secrets would you like to work on?")
 		if err != nil || t == "" {
 			return err
 		}
@@ -407,11 +402,10 @@ func (a *App) cmdSecrets(args []string) error {
 		return nil
 	}
 	if mode == "" {
-		fmt.Fprintln(os.Stderr, "\n  Only check (read-only token), or check and then fill in / change values (editor token)?")
-		i, err := pickOne("What do you want to do?", []item{
-			{label: "Check only", detail: "read-only audit, viewer token, changes nothing"},
-			{label: "Check and fix", detail: "then fill in what's missing or change chosen fields (editor token)"},
-		}, "Choose")
+		i, err := pickOne("What would you like to do with them?", []item{
+			{label: "Check only", detail: "Changes nothing. Needs a token with the viewer role"},
+			{label: "Check and fix", detail: "Then fill in or change values. Needs a token with the editor role"},
+		}, "go back")
 		if err != nil || i < 0 {
 			return err
 		}
@@ -428,7 +422,7 @@ func (a *App) cmdSecrets(args []string) error {
 	}
 	defer p.Close()
 
-	logf("audit of %s", target)
+	logf("checking the secrets for %s", target)
 	var audits []*itemAudit
 	problems := false
 	for _, t := range ts {
@@ -446,7 +440,7 @@ func (a *App) cmdSecrets(args []string) error {
 	switch mode {
 	case "audit":
 		if problems {
-			logf("issues found. Nothing was changed. Repair with: nixlxc secrets fix %s  (or update to re-enter values)", target)
+			logf("some items need attention (see above). Nothing was changed. To fill in what's missing, run: nixlxc secrets fix %s  (or use update to re-enter values)", target)
 			if guided {
 				return nil
 			}
@@ -471,10 +465,10 @@ func (a *App) cmdSecrets(args []string) error {
 	}
 	// guided edit
 	for {
-		i, err := pickOne("What next?", []item{
-			{label: "Fill in what's missing", detail: "asks only for MISSING / empty fields", disabled: !problems},
-			{label: "Change chosen fields", detail: "pick fields from a list; Enter keeps a value"},
-		}, "Choose")
+		i, err := pickOne("What would you like to do next?", []item{
+			{label: "Fill in what's missing", detail: "You're only asked for fields that are missing or empty", disabled: !problems},
+			{label: "Change fields you choose", detail: "Pick them from a list. Any others keep their value"},
+		}, "go back")
 		if err != nil || i < 0 {
 			return err
 		}
@@ -528,7 +522,7 @@ func updateChosen(p *PassSession, audits []*itemAudit, target string) error {
 			refs = append(refs, ref{au, f.Name})
 		}
 	}
-	sel, err := pickMany("Which fields do you want to set?", items, "Fields")
+	sel, err := pickMany("Which fields would you like to change?", items)
 	if err != nil || len(sel) == 0 {
 		return err
 	}

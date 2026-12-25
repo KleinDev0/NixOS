@@ -1,9 +1,11 @@
 package main
 
 // Proxmox over root SSH from the dev box. One entry node is configured; the
-// others are reached through it with ssh -J. Nothing is installed on Proxmox.
-// Host keys are checked as usual: an unknown key is an error with
-// instructions, never silently accepted.
+// others are reached through it. Nothing is installed on Proxmox. Logging in
+// is left to ssh: a key if one works, otherwise ssh asks for the root
+// password on the terminal. Host keys are checked as usual: an unknown key is
+// a question from ssh (or an error without a terminal), never silently
+// accepted.
 
 import (
 	"bytes"
@@ -168,13 +170,28 @@ func connectCluster(cfg *Config) (*Cluster, error) {
 	return c, nil
 }
 
-// dest: SSH options that pick the destination. "" or the entry node's name
-// means the entry node itself.
+// dest: SSH options that pick the destination, as a user would type them.
+// "" or the entry node's name means the entry node itself.
 func (c *Cluster) dest(node string) []string {
 	if node == "" || node == c.entryNode {
 		return []string{"root@" + c.cfg.PVEHost}
 	}
 	return []string{"-J", "root@" + c.cfg.PVEHost, "root@" + node}
+}
+
+// connArgs: what nixlxc itself passes to ssh to reach a node. Other nodes
+// are reached through the entry node's already open control master (ssh -W
+// over it), not with -J: -J would log in to the entry node again, and with
+// password logins that means typing its password once more for every node.
+func (c *Cluster) connArgs(node, cp string) []string {
+	if node == "" || node == c.entryNode {
+		return c.dest("")
+	}
+	// ssh expands % tokens in ProxyCommand itself, so the %C in the control
+	// path is doubled to reach the inner ssh intact.
+	inner := append(baseSSHOpts(strings.ReplaceAll(cp, "%", "%%")),
+		"-o", "ControlMaster=no", "-W", "%h:%p", "root@"+c.cfg.PVEHost)
+	return []string{"-o", "ProxyCommand=ssh " + shjoin(inner...), "root@" + node}
 }
 
 // sshHint: the command a user would type to reach that node.
@@ -194,25 +211,47 @@ func (c *Cluster) controlPath() (string, error) {
 	return filepath.Join(d, "cm-%C"), nil
 }
 
+// baseSSHOpts: options for every ssh that rides on a control master. They
+// never prompt (BatchMode): all logging in happens in ensureMaster.
 func baseSSHOpts(cp string) []string {
+	return append([]string{"-o", "BatchMode=yes"}, commonSSHOpts(cp)...)
+}
+
+func commonSSHOpts(cp string) []string {
 	return []string{
-		"-o", "BatchMode=yes",
 		"-o", "ConnectTimeout=10",
 		"-o", "ServerAliveInterval=30",
 		"-o", "ControlPath=" + cp,
 	}
 }
 
-// ensureMaster starts a control master for the node (once). Connection and
-// host key problems are diagnosed here, before anything else runs there.
+// ensureMaster starts a control master for the node (once). This is the only
+// place a login happens: on a terminal, ssh may ask for the root password
+// (and about an unknown host key) itself, straight on the terminal, so
+// nixlxc never sees the password. Every later command reuses the connection.
+// Without a terminal nothing can be asked, so only key logins work.
 func (c *Cluster) ensureMaster(node string) error {
 	key := strings.Join(c.dest(node), " ")
 	if c.masters[key] {
 		return nil
 	}
+	if node != "" && node != c.entryNode {
+		if err := c.ensureMaster(""); err != nil {
+			return err
+		}
+	}
 	cp, err := c.controlPath()
 	if err != nil {
 		return err
+	}
+	opts := baseSSHOpts(cp)
+	if isTerminal() {
+		opts = commonSSHOpts(cp)
+		who := "root@" + c.cfg.PVEHost
+		if node != "" && node != c.entryNode {
+			who = "root@" + node
+		}
+		logf("connecting to %s (if ssh asks for a password, it's root's password on that node)", who)
 	}
 	d, _ := privateDir()
 	errf, err := os.CreateTemp(d, "ssh-err.")
@@ -221,15 +260,15 @@ func (c *Cluster) ensureMaster(node string) error {
 	}
 	defer os.Remove(errf.Name())
 	defer errf.Close()
-	args := append(baseSSHOpts(cp), "-o", "ControlMaster=yes", "-o", "ControlPersist=10m", "-f", "-N")
-	args = append(args, c.dest(node)...)
+	args := append(opts, "-o", "ControlMaster=yes", "-o", "ControlPersist=10m", "-f", "-N")
+	args = append(args, c.connArgs(node, cp)...)
 	runErr := runCmd("ssh", args, cmdOpts{stderr: errf})
 	if runErr != nil {
 		msg, _ := os.ReadFile(errf.Name())
 		return c.sshError(node, string(msg))
 	}
 	c.masters[key] = true
-	destCopy := c.dest(node)
+	destCopy := c.connArgs(node, cp)
 	addCleanup(func() {
 		a := append(baseSSHOpts(cp), "-O", "exit")
 		a = append(a, destCopy...)
@@ -248,9 +287,12 @@ func (c *Cluster) sshError(node, stderr string) error {
 	case strings.Contains(stderr, "REMOTE HOST IDENTIFICATION HAS CHANGED"):
 		return fmt.Errorf("the SSH host key of %s has CHANGED. Find out why before going on (reinstalled node, or something in between?). Only after checking, remove the old key with ssh-keygen -R and run: %s", who, hint)
 	case strings.Contains(stderr, "Host key verification failed"), strings.Contains(stderr, "host key is known"):
-		return fmt.Errorf("the SSH host key of %s is not known yet. Run this once, check the fingerprint against the node (Proxmox UI > node > Shell: ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub) and accept it:\n    %s", who, hint)
+		return fmt.Errorf("the SSH host key of %s was not accepted, so nothing was sent to it. Run this once, compare the fingerprint with the node's (Proxmox UI > node > Shell: ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub) and answer yes:\n    %s", who, hint)
 	case strings.Contains(stderr, "Permission denied"):
-		return fmt.Errorf("root SSH login to %s was refused: add your public key to /root/.ssh/authorized_keys on the node (Proxmox keeps it cluster-wide), then try: %s", who, hint)
+		if !isTerminal() {
+			return fmt.Errorf("the root SSH login to %s was refused. Without a terminal ssh can't ask for a password, so this needs an SSH key in /root/.ssh/authorized_keys on the node. Try: %s", who, hint)
+		}
+		return fmt.Errorf("the root SSH login to %s was refused. Check the password, and that the node allows root to log in with one (PermitRootLogin yes in /etc/ssh/sshd_config, which is Proxmox's default). To see ssh's own messages, try: %s", who, hint)
 	}
 	last := strings.TrimSpace(stderr)
 	if i := strings.LastIndex(last, "\n"); i >= 0 {
@@ -267,7 +309,7 @@ func (c *Cluster) run(node, cmd string, o cmdOpts) error {
 	}
 	cp, _ := c.controlPath()
 	args := append(baseSSHOpts(cp), "-o", "ControlMaster=auto", "-o", "ControlPersist=no")
-	args = append(args, c.dest(node)...)
+	args = append(args, c.connArgs(node, cp)...)
 	args = append(args, "--", cmd)
 	return runCmd("ssh", args, o)
 }

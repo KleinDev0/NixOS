@@ -107,7 +107,7 @@ func promptURL() (string, error) {
 	if !isTerminal() {
 		return "", errors.New("no terminal to ask for the Headscale URL")
 	}
-	u, err := readLine("  Headscale URL (e.g. https://headscale.<your-domain>; Enter skips the join): ")
+	u, err := readLine("  What is your Headscale URL? For example https://headscale.<your-domain>\n  URL (press Enter to skip joining the tailnet): ")
 	if err != nil || u == "" {
 		return "", errors.New("no URL given, skipping the tailnet join")
 	}
@@ -126,7 +126,8 @@ func promptKey() ([]byte, error) {
     sudo %s
 
   (on a Proxmox node: pct exec <headscale-vmid> -- %s/bash -lc '%s')
-  Single-use and short-lived, so make it right before you paste. Enter skips the join.
+  The key works once and expires quickly, so create it right before you paste it.
+  Press Enter without a key to skip joining the tailnet.
 `, mintCmd, nixosBin, mintCmd)
 	k, err := readHidden("  Pre-auth key (hidden): ")
 	if err != nil {
@@ -219,7 +220,7 @@ func (a *App) cmdJoin(args []string) error {
 		if !isTerminal() {
 			return usageErr("join [--force] <host>")
 		}
-		h, err := a.chooseDeployed(cl, "Join which container to the tailnet?", func(ct CT) string {
+		h, err := a.chooseDeployed(cl, "Which container should join the tailnet?", func(ct CT) string {
 			if ct.Status != "running" {
 				return ""
 			}
@@ -273,9 +274,9 @@ func (a *App) chooseDeployed(cl *Cluster, title string, extra func(CT) string) (
 		case !ok:
 			items = append(items, item{label: h, detail: "not deployed", disabled: true})
 		case ct.Status != "running":
-			items = append(items, item{label: h, detail: fmt.Sprintf("CT %s on %s (%s)", ct.VMID, ct.Node, ct.Status), disabled: true})
+			items = append(items, item{label: h, detail: fmt.Sprintf("container %s on %s (%s)", ct.VMID, ct.Node, ct.Status), disabled: true})
 		default:
-			d := fmt.Sprintf("CT %s on %s (running)", ct.VMID, ct.Node)
+			d := fmt.Sprintf("container %s on %s (running)", ct.VMID, ct.Node)
 			if extra != nil {
 				if e := extra(ct); e != "" {
 					d += ", " + e
@@ -284,7 +285,7 @@ func (a *App) chooseDeployed(cl *Cluster, title string, extra func(CT) string) (
 			items = append(items, item{label: h, detail: d})
 		}
 	}
-	i, err := pickOne(title, items, "Which")
+	i, err := pickOne(title, items, "go back")
 	if err != nil || i < 0 {
 		return "", err
 	}
