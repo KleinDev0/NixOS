@@ -217,11 +217,13 @@ UNIT
     fi
   done
 fi
-for app in "${apps[@]}"; do
+for i in "${!apps[@]}"; do
+  app=${apps[$i]}
   where="$root/$app"
   if mountpoint -q "$where"; then
     if [[ -e "$where/$marker" ]]; then s="mounted, marker OK"
-    else s="mounted, NO MARKER (touch $where/$marker on the NAS)"; fi
+    # The marker path on the NAS itself (the export path), not the node's.
+    else s="mounted, NO MARKER: on the NAS run: touch ${whats[$i]#*:}/$marker (already there? check the share's Mapall)"; fi
   else
     s="NOT MOUNTED (journalctl -u $(systemd-escape -p --suffix=mount "$where"))"
   fi
