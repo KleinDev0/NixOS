@@ -42,9 +42,8 @@ in
       # TODO: your public Pangolin server.
       endpoint = "https://pangolin.example.com";
     };
-    # Holds NEWT_ID and NEWT_SECRET (from Pangolin when you create the site).
-    # Provision by hand (root-only, mode 0400) until secrets management is set up.
-    environmentFile = "/var/lib/secrets/newt.env";
+    # NEWT_ID and NEWT_SECRET, rendered from secrets/headscale/newt.env.tmpl.
+    environmentFile = "${config.site.secretsDir}/newt.env";
     # Declares the public resource in Pangolin. Tailscale clients can't do
     # browser SSO, so Pangolin auth must be off for this resource.
     blueprint.proxy-resources.headscale = {

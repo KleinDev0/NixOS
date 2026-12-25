@@ -1,0 +1,227 @@
+# Deploying NixOS LXC containers on Proxmox
+
+One command per container:
+
+```sh
+./scripts/deploy-lxc.sh <hostname>
+```
+
+It prompts (hidden) for a Proton Pass access token and renders that host's
+secrets. Only after that succeeds does it create the container, push the secrets
+in, and switch it to `nixosConfigurations.<hostname>`. A bad token or a wrong
+reference stops it before anything is created.
+
+Secret inventory: [SECRETS.md](../SECRETS.md).
+
+---
+
+## 1. One-time setup
+
+### Proxmox host requirements
+
+- Proxmox VE with `devN` passthrough for containers (`pct create --dev0`). Proxmox
+  added this in 8.1, as far as I know. On older versions, add `/dev/net/tun` by hand
+  with `lxc.cgroup2.devices.allow` / `lxc.mount.entry`.
+- `/dev/net/tun` exists on the host (Tailscale needs it in every container).
+- `git`, `curl` and `jq` installed (`apt install git curl jq`).
+
+### Install pass-cli on the Proxmox host
+
+From the [installation docs](https://protonpass.github.io/pass-cli/get-started/installation/):
+
+```sh
+curl -fsSL https://proton.me/download/pass-cli/install.sh | bash
+pass-cli --version
+```
+
+If you'd rather not pipe a script into bash, the same page documents a manual install:
+download the binary listed in `https://proton.me/download/pass-cli/versions.json`,
+check its sha256, then `chmod +x` it and put it in your `PATH`.
+
+Don't log in on the Proxmox host. The scripts log in on every run, with a
+session that lives only in `/dev/shm` and is logged out and deleted on exit.
+
+### Create the vault and two access tokens
+
+There are two tokens on purpose. The deploy token can only **read**. Writing
+needs a separate **editor** token that you mint only when you change secrets.
+
+On your **workstation** (not the Proxmox host), log in to pass-cli as yourself:
+
+```sh
+pass-cli vault create --name PassCLI           # or create it in the Proton Pass app
+
+# Read-only, used by deploy-lxc.sh / rotate-secrets.sh on the Proxmox host
+pass-cli pat create --name proxmox-deploy --expiration 3m
+pass-cli pat access grant --personal-access-token-name proxmox-deploy \
+  --vault-name PassCLI --role viewer
+
+# Read-write, used only by set-secrets.sh. Short-lived; mint it when needed.
+pass-cli pat create --name secrets-editor --expiration 1h
+pass-cli pat access grant --personal-access-token-name secrets-editor \
+  --vault-name PassCLI --role editor
+```
+
+Each token is shown **once**. Store the deploy token in a *different* vault (not
+`PassCLI`), so the token can't read itself. Expiry is mandatory (`1h`…`1y`). Renew
+with `pass-cli pat renew` (the old token stops working at once).
+
+### Fill and check the vault: `set-secrets.sh`
+
+Rather than creating items by hand, let the script do it. It reads the item and
+field names from `secrets/<host>/*.env.tmpl`, so they always match what the
+deploy reads. **By default it only audits** and changes nothing:
+
+```sh
+./scripts/set-secrets.sh headscale                  # AUDIT: report only (viewer token is enough)
+./scripts/set-secrets.sh --fix headscale            # create missing items, fill missing/empty fields
+./scripts/set-secrets.sh --update music navidrome   # re-enter every field of one item
+```
+
+The audit reports, per item:
+
+| Status / finding | Meaning | Repair |
+|---|---|---|
+| `MISSING` | item doesn't exist | `--fix` |
+| `DUPLICATE` | several items share the title, so deploys pick one at random | delete the extras in Proton Pass (the IDs are listed) |
+| field missing or empty | checked one field at a time with `pass-cli inject`, exactly like a deploy | `--fix` |
+| stored as `text`, not hidden | right name, but the value is visible in the app | `--update` (Enter keeps the value) |
+| stale fields | fields on the item the template no longer uses | `--update` drops them |
+| placeholder `none` | informational: fine for the Headscale host's first deploy | set the real value later with `--update` |
+
+The field-type and stale-field checks read `pass-cli item view --output json`.
+The docs don't describe that JSON, so these checks are best-effort, and the audit
+says "not checked" if it can't parse it. Exit status: `0` all OK, `1` issues found.
+
+How writes work:
+
+- Write modes need the **editor** token. Each value is typed at a hidden prompt,
+  twice. Type `:gen` for 32 random bytes (base64), or `none` where SECRETS.md says so.
+- `--fix` asks only for what's missing or empty and keeps everything else.
+  `--update` asks for every field. Press Enter to keep a field's current value
+  (still re-stored cleanly as hidden).
+- Items are **re-created**: the new item first, then the old one is permanently
+  deleted, after you confirm. `pass-cli item update` only takes values as
+  command-line arguments, which `ps` and endpoint monitoring can see. The script
+  never puts a value in a process argument (values go to pass-cli as JSON on stdin).
+- Afterwards every field is read back with `pass-cli inject` and compared.
+- It runs anywhere with pass-cli, `jq` and `/dev/shm` (Linux). No root or Proxmox needed.
+
+Then push changes into running containers with `rotate-secrets.sh <host>`.
+
+### Build the template and upload it
+
+On a machine with Nix and flakes (e.g. the dev box), from this repo:
+
+```sh
+nix build .#lxc-template
+ls result/tarball/            # nixos-image-lxc-proxmox-<version>.tar.xz
+scp result/tarball/*.tar.xz \
+  root@<proxmox>:/var/lib/vz/template/cache/nixos-lxc-template.tar.xz
+```
+
+`/var/lib/vz/template/cache/` is the `local` storage's template directory, so the
+scripts' default `TEMPLATE=local:vztmpl/nixos-lxc-template.tar.xz` finds it.
+Rebuild and re-upload it now and then. The template only needs to boot and run
+`nixos-rebuild`, because each container switches to its own config straight away.
+
+> The build fails until `site.adminSshKeys` in `site.nix` has at least one public
+> key. This is deliberate, so a server nobody can log in to can't be built.
+
+### Clone the repo on the Proxmox host
+
+```sh
+git clone https://github.com/KleinDev0/NixOS.git /root/nixos-configs
+```
+
+The repo is public, so containers build straight from
+`github:KleinDev0/NixOS/<commit>#<host>`, the exact commit you have checked out.
+That commit must be pushed. The scripts refuse uncommitted changes. If the repo
+ever goes private, the script detects it and instead tars this checkout
+(`git archive HEAD`, no `.git`) into the container and builds from that.
+No GitHub credential ever goes into a container. Note: nightly auto-upgrade
+pulls `site.flakeUrl` from GitHub, so it would stop working on a private repo.
+
+## 2. Deploying a container
+
+```sh
+cd /root/nixos-configs && git pull
+./scripts/deploy-lxc.sh immich
+```
+
+The script:
+
+1. checks that the host exists in the repo, that no container already has that
+   name, and that the template is there
+2. prompts for the token, logs in to pass-cli (session in `/dev/shm`) and renders
+   `secrets/<host>/*.env.tmpl`. It checks that every reference resolved to a non-empty value.
+3. `pct create` with the next free ID, `--ostype unmanaged --unprivileged 1
+   --features nesting=1`, sized from `hosts/<host>/container.conf`
+4. starts the container and waits until DNS works inside it
+5. pushes each secret to `/var/lib/secrets/<service>.env` (0600, root)
+6. runs `nixos-rebuild switch --flake …#<host>` inside the container
+
+If the rebuild fails, the container is left running for inspection. The script
+prints the `pct enter` / `pct destroy` commands.
+
+**Networking:** with `--ostype unmanaged`, Proxmox doesn't configure networking
+inside the container, so NixOS runs DHCP on `eth0` (`modules/lxc.nix`). For a
+stable address, set `HWADDR` in `container.conf` and add a DHCP reservation.
+
+**Bind mounts** (`MP0=` in `container.conf`): in an unprivileged container,
+container uid N is host uid 100000+N. Look up the service's uid inside the
+container (`id immich`) and `chown -R 100000+N` the host directory. Or mount
+read-only when the service only reads (the music library).
+
+### First rollout order
+
+1. `headscale`, with `headscale-tailscale/TAILSCALE_AUTH_KEY` set to `none`.
+2. In Pangolin, check the Headscale resource exists and SSO is **off** (Newt's
+   blueprint declares it). Headscale must be reachable at `site.headscaleUrl`.
+3. Mint pre-auth keys on the headscale host ([SECRETS.md](../SECRETS.md)) and
+   store them in `immich-tailscale`, `music-tailscale` and `headscale-tailscale`.
+4. `./scripts/rotate-secrets.sh headscale` (joins headscale's own Tailscale client),
+   then deploy `immich` and `music`.
+
+## 3. Rotating a secret
+
+1. Update the value: `./scripts/set-secrets.sh --update <hostname> [service]`
+   (or edit it in the Proton Pass app). Then `./scripts/set-secrets.sh <hostname>` to audit.
+2. On the Proxmox host:
+
+   ```sh
+   ./scripts/rotate-secrets.sh <hostname>
+   ```
+
+This re-renders **all** of that host's templates, pushes them in, and restarts the
+units that read them (systemd only reads an `EnvironmentFile` when a unit starts).
+Service-to-unit mapping is in `units_for_service` in `scripts/lib/common.sh`:
+`tailscale` restarts `tailscaled-autoconnect.service`, and anything else restarts `<service>.service`.
+
+## 4. Checklists
+
+### Adding a new host
+
+- [ ] `hosts/<name>/default.nix` with the service config. Pin its primary package
+      with a new `nixpkgs-<name>` input in `flake.nix` and `site.pinnedPkgs` in `modules/base.nix`.
+- [ ] Add `<name> = { };` to `hosts` in `flake.nix`.
+- [ ] Open service ports only on `tailscale0`: `networking.firewall.interfaces.tailscale0.allowedTCPPorts`.
+- [ ] `hosts/<name>/container.conf` with sizing (keys: `scripts/lib/common.sh`).
+- [ ] `secrets/<name>/tailscale.env.tmpl` (every host joins the tailnet).
+- [ ] `./scripts/set-secrets.sh --fix <name>` (fresh pre-auth key), then
+      `./scripts/set-secrets.sh <name>` to audit. Update SECRETS.md.
+- [ ] `nix flake check`. Commit and push. Then `deploy-lxc.sh <name>` on the Proxmox host.
+
+### Adding a secret to a service
+
+- [ ] Point the module at `"${config.site.secretsDir}/<service>.env"`. Use its
+      `environmentFile` / `*File` option if it has one, otherwise
+      `systemd.services.<unit>.serviceConfig.EnvironmentFile`.
+- [ ] If the app needs the secret inside a config file: keep a `${VAR}` template
+      in the repo and render it with `envsubst` in `ExecStartPre` into a 0700
+      `RuntimeDirectory` (pattern: `modules/tailscale.nix`).
+- [ ] `secrets/<host>/<service>.env.tmpl` line: `VAR={{ pass://PassCLI/<host>-<service>/VAR }}`.
+- [ ] If the unit isn't `<service>.service`, add it to `units_for_service`.
+- [ ] `./scripts/set-secrets.sh <host> <service>`: the audit reports the new field as missing.
+      Then `--fix` to fill it. Add a row to SECRETS.md.
+- [ ] Never: a value in the repo, a Nix string, `builtins.readFile`, or an option that takes the value itself.

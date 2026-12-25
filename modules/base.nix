@@ -28,6 +28,8 @@ in
   fonts.fontconfig.enable = false;
   # Security-focused tools can be added per host, but none are installed by default.
   environment.systemPackages = [ ];
+  # Flakes are fetched and rebuilt inside the container, which needs git.
+  programs.git.enable = true;
 
   time.timeZone = cfg.timeZone;
 

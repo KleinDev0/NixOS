@@ -4,6 +4,7 @@
     ./site-options.nix
     ./lxc.nix
     ./base.nix
+    ./secrets.nix
     ./ssh.nix
     ./firewall.nix
     ./tailscale.nix

@@ -13,6 +13,9 @@
       MusicFolder = "/srv/music";
       EnableInsightsCollector = false;
     };
+    # ND_PASSWORDENCRYPTIONKEY, rendered from secrets/music/navidrome.env.tmpl.
+    # Without it, Navidrome encrypts stored passwords with its built-in default key.
+    environmentFile = "${config.site.secretsDir}/navidrome.env";
   };
 
   networking.firewall.interfaces.tailscale0.allowedTCPPorts = [

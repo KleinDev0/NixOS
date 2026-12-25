@@ -38,14 +38,24 @@
           ];
         };
 
+      # One entry per container. The attribute name is the hostname passed to
+      # scripts/deploy-lxc.sh and must match hosts/<name>/ and secrets/<name>/.
       hosts = {
         headscale = { };
         immich = { };
         music = { };
+        # Base image every container is created from (no service).
+        lxc-template = { };
       };
     in
     {
       nixosConfigurations = builtins.mapAttrs mkHost hosts;
+
+      # Proxmox LXC template tarball, using nixpkgs' native image builder:
+      #   nix build .#lxc-template
+      #   -> result/tarball/nixos-image-lxc-proxmox-*.tar.xz
+      packages.x86_64-linux.lxc-template =
+        self.nixosConfigurations.lxc-template.config.system.build.images.proxmox-lxc;
 
       # `nix flake check` builds every host's system closure (eval + build).
       checks.x86_64-linux = builtins.mapAttrs (

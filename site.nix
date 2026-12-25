@@ -17,12 +17,9 @@
     # TODO: set your real domain.
     headscaleUrl = "https://headscale.example.com";
 
-    # Where hosts fetch this flake from when they auto-upgrade, e.g.
-    # "git+https://git.example.com/you/nixos-configs" or
-    # "git+ssh://git@github.com/you/nixos-configs".
-    # Auto-upgrade stays off (with a build warning) until this is set.
-    # TODO: set once the repo has a remote the servers can reach.
-    flakeUrl = null;
+    # Where hosts fetch this flake from when they auto-upgrade (the default
+    # branch of the public GitHub repo). Set to null to turn auto-upgrade off.
+    flakeUrl = "github:KleinDev0/NixOS";
 
     timeZone = "UTC";
   };

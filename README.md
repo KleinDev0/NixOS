@@ -33,56 +33,46 @@ modules/             baseline every host imports
   base.nix           minimal profile, users, sudo, nix settings, pinned package sets
   ssh.nix            hardened OpenSSH
   firewall.nix       default-deny
+  secrets.nix        /var/lib/secrets convention (paths only, never values)
   tailscale.nix      Tailscale + Headscale login + Tailscale SSH
   auto-upgrade.nix   nightly upgrade (base nixpkgs only)
 hosts/<name>/        one directory per server/service
+  default.nix        NixOS config (nixosConfigurations.<name>)
+  container.conf     Proxmox sizing/network for deploy-lxc.sh (non-secret)
+hosts/lxc-template/  base image every container starts from
+secrets/<name>/      <service>.env.tmpl: pass:// references for pass-cli inject
+scripts/             set-secrets.sh (fill Proton Pass), deploy-lxc.sh, rotate-secrets.sh
+docs/deploy.md       deployment guide
+SECRETS.md           secret inventory
 ```
 
 ## Before first deploy
 
-1. Fill in the `TODO`s in `site.nix` (SSH keys are required: the build fails without them),
-   and `hosts/headscale/default.nix` (domains, Pangolin endpoint).
-2. Push this repo somewhere the servers can read it and set `site.flakeUrl`.
-   Until then, auto-upgrade is off and the build warns about it.
+Fill in the `TODO`s in `site.nix` (SSH keys are required: the build fails without them)
+and in `hosts/headscale/default.nix` (domains, Pangolin endpoint).
 
-## Building a container template
+## Deploying
+
+One command per container on the Proxmox host: `./scripts/deploy-lxc.sh <hostname>`.
+Full guide, including one-time setup and rotation: **[docs/deploy.md](docs/deploy.md)**.
 
 ```sh
-nix build .#nixosConfigurations.immich.config.system.build.tarball
-# -> result/tarball/*.tar.xz ; copy it to Proxmox's vztmpl storage, then:
-pct create <id> local:vztmpl/<file>.tar.xz \
-  --ostype unmanaged --unprivileged 1 --features nesting=1 \
-  --hostname immich --net0 name=eth0,bridge=vmbr0,ip=dhcp \
-  --rootfs local-lvm:16 --cmode console
+nix build .#lxc-template   # base template tarball -> result/tarball/*.tar.xz
 ```
 
-Tailscale needs `/dev/net/tun`. Add it to `/etc/pve/lxc/<id>.conf`:
+## Secrets
 
-```
-dev0: /dev/net/tun
-```
-
-Data (Immich photos, music library) should live on Proxmox bind mounts (`mpX`),
-not on the container rootfs.
-
-## Secrets (until secrets management is set up)
-
-These are read at runtime and never enter the Nix store. Create them by hand, owned by root, mode `0400`:
-
-| Path                                  | Host        | Contents                                  |
-|---------------------------------------|-------------|-------------------------------------------|
-| `/var/lib/secrets/tailscale-authkey`  | all         | Headscale pre-auth key (optional)         |
-| `/var/lib/secrets/newt.env`           | `headscale` | `NEWT_ID=...` and `NEWT_SECRET=...`       |
-
-Without an auth key, join by hand: `sudo tailscale up --login-server <url> --ssh`.
+No secret values live in this repo, in any form. Services read
+`/var/lib/secrets/<service>.env` at runtime. That file is rendered from Proton Pass
+(`secrets/<host>/<service>.env.tmpl`, `pass://` references only) and pushed in by the
+deploy script. Inventory and rules: **[SECRETS.md](SECRETS.md)**.
 
 ## Day to day
 
 ```sh
-# Flakes need: --extra-experimental-features 'nix-command flakes' on this dev box
 nix flake check                                   # eval + build all hosts
 nixos-rebuild switch --flake .#immich \
-  --target-host admin@immich --sudo                # deploy over SSH (MagicDNS name)
+  --target-host admin@immich --sudo                # push a change to a running host over SSH
 
 nix flake update nixpkgs                          # bump base for everything
 nix flake update nixpkgs-immich                   # deliberately upgrade Immich
