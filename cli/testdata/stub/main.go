@@ -1,7 +1,8 @@
 // Command stub emulates the external programs nixlxc drives, for the e2e
-// test: ssh, pct, pvesh, pvesm, pass-cli, hostname, mountpoint,
-// systemd-escape, systemctl, mount.nfs, and a git wrapper. It is installed
-// under each of those names (symlinks) and dispatches on argv[0].
+// test: ssh, pct, pvesh, pvesm, pass-cli, hostname, mountpoint, findmnt,
+// touch, showmount, systemd-escape, systemctl, mount.nfs, and a git wrapper.
+// It is installed under each of those names (symlinks) and dispatches on
+// argv[0].
 //
 // A small two-node cluster (pve1, pve2; pve3 offline) lives in $STUB_DIR.
 // Fake ssh runs the remote command locally with bash, as if on the node,
@@ -23,6 +24,9 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
+
+	"golang.org/x/term"
 )
 
 var dir = os.Getenv("STUB_DIR")
@@ -41,6 +45,13 @@ func main() {
 		code = pvesh(args)
 	case "pvesm":
 		code = pvesm(args)
+	case "vzdump":
+		appendLine("vzdump.log", args)
+		if os.Getenv("STUB_BACKUP_FAIL") == "1" {
+			code = die("vzdump: no space left on device")
+		}
+	case "nix":
+		code = nix(args)
 	case "pass-cli":
 		code = pass(args)
 	case "hostname":
@@ -57,7 +68,15 @@ func main() {
 	case "systemd-escape":
 		p := args[len(args)-1]
 		fmt.Println(strings.ReplaceAll(strings.Trim(p, "/"), "/", "-") + ".mount")
-	case "systemctl", "mount.nfs":
+	case "systemctl":
+		code = systemctl(args)
+	case "findmnt":
+		code = findmnt(args)
+	case "touch":
+		code = touch(args)
+	case "showmount":
+		code = showmount(args)
+	case "mount.nfs":
 	case "git":
 		code = git(args)
 	default:
@@ -164,7 +183,7 @@ loop:
 	if !master && !batch {
 		return die("ssh without BatchMode=yes")
 	}
-	if master && batch {
+	if master && batch && os.Getenv("STUB_ALLOW_BATCH_MASTER") != "1" {
 		return die("control master with BatchMode=yes on a terminal: it could not ask for a password")
 	}
 	for _, o := range opts {
@@ -216,10 +235,30 @@ loop:
 		fmt.Fprintf(os.Stderr, "No ED25519 host key is known for %s and you have requested strict checking.\nHost key verification failed.\n", host)
 		return 255
 	}
+	// A node without a usable key: a BatchMode login is refused, a login
+	// that may ask succeeds (as if the password was typed).
+	if os.Getenv("STUB_NEEDS_PASSWORD") == node && master && batch {
+		fmt.Fprintf(os.Stderr, "root@%s: Permission denied (publickey,password).\n", host)
+		return 255
+	}
 	mfile := filepath.Join(dir, "masters", node)
 	if ctl == "exit" {
 		os.Remove(mfile)
 		return 0
+	}
+	// STUB_PASSWORD_PROMPT=1: a master that may ask does ask, on /dev/tty
+	// as ssh does, and takes any answer.
+	if master && !batch && os.Getenv("STUB_PASSWORD_PROMPT") == "1" {
+		tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+		if err != nil {
+			return die("ssh: no terminal to ask for the password on: %v", err)
+		}
+		fmt.Fprintf(tty, "root@%s's password: ", host)
+		b := make([]byte, 256)
+		n, _ := tty.Read(b)
+		fmt.Fprint(tty, "\r\n")
+		tty.Close()
+		appendLine("passwords.log", map[string]any{"node": node, "typed": n > 1})
 	}
 	if master {
 		os.MkdirAll(filepath.Dir(mfile), 0o700)
@@ -231,7 +270,7 @@ loop:
 	}
 	cmd := strings.Join(rest, " ")
 	nd := filepath.Join(dir, "nodes", node)
-	for _, p := range []string{"shm", "tmp", "tun", "nas", "systemd"} {
+	for _, p := range []string{"shm", "tmp", "tun", "nas", "systemd", "net/vmbr0"} {
 		os.MkdirAll(filepath.Join(nd, p), 0o700)
 	}
 	r := strings.NewReplacer(
@@ -240,6 +279,7 @@ loop:
 		"/tmp", filepath.Join(nd, "tmp"),
 		"/mnt/nas", filepath.Join(nd, "nas"),
 		"/etc/systemd/system", filepath.Join(nd, "systemd"),
+		"/sys/class/net", filepath.Join(nd, "net"),
 	)
 	c := exec.Command("bash", "-c", r.Replace(cmd))
 	c.Stdin, c.Stdout, c.Stderr = os.Stdin, os.Stdout, os.Stderr
@@ -296,6 +336,8 @@ func pvesh(args []string) int {
 		}
 		b, _ := json.Marshal(res)
 		fmt.Println(string(b))
+	case "get /nodes/pve1/storage/local/content --content backup --vmid 101 --output-format json":
+		fmt.Println(`[{"volid":"local:backup/1","ctime":1,"notes":"nixlxc: before an update"},{"volid":"local:backup/2","ctime":2,"notes":"nixlxc: before an update"},{"volid":"local:backup/3","ctime":3,"notes":"nixlxc: before an update"},{"volid":"local:backup/4","ctime":4,"notes":"nixlxc: before an update"},{"volid":"local:backup/own","ctime":0,"notes":"mine"}]`)
 	case "get /cluster/nextid":
 		n := 100
 		for _, c := range loadCTs() {
@@ -307,18 +349,58 @@ func pvesh(args []string) int {
 	case "get /nodes --output-format json":
 		fmt.Println(`[{"node":"pve2","status":"online"},{"node":"pve1","status":"online"},{"node":"pve3","status":"offline"}]`)
 	default:
+		if m := reCTConfig.FindStringSubmatch(strings.Join(args, " ")); m != nil {
+			return ctConfig(m[1], m[2])
+		}
 		return die("pvesh: unexpected %v", args)
 	}
 	return 0
 }
 
-func pvesm(args []string) int {
-	if len(args) == 2 && args[0] == "path" && args[1] == "local:vztmpl/nixos-lxc-template.tar.xz" {
-		fmt.Println("/var/lib/vz/template/cache/nixos-lxc-template.tar.xz")
-		return 0
+// templatePath: where the node keeps a template volume ("" for a storage it
+// doesn't have).
+func templatePath(volid string) string {
+	name, ok := strings.CutPrefix(volid, "local:vztmpl/")
+	if !ok {
+		return ""
 	}
-	fmt.Fprintf(os.Stderr, "pvesm: no such volume\n")
-	return 2
+	return filepath.Join(dir, "nodes", os.Getenv("STUB_NODE"), "vz", name)
+}
+
+// pvesm: like the real one, path answers for files that don't exist too.
+func pvesm(args []string) int {
+	switch {
+	case len(args) == 2 && args[0] == "path" && templatePath(args[1]) != "":
+		fmt.Println(templatePath(args[1]))
+	case strings.Join(args, " ") == "status --content backup":
+		if os.Getenv("STUB_NO_BACKUP") != "1" {
+			fmt.Println("Name Type Status Total Used Available %\nlocal dir active 100000000 10000000 90000000 10.00%")
+		}
+	case args[0] == "free":
+		appendLine("freed.log", args[1])
+	case strings.Join(args, " ") == "status --content rootdir":
+		store := os.Getenv("STUB_STORE")
+		if store == "" {
+			store = "local-lvm"
+		}
+		fmt.Printf("Name             Type     Status           Total            Used       Available        %%\n%-10s    lvmthin     active       100000000        10000000        90000000   10.00%%\nold-disk         dir   inactive               0               0               0    0.00%%\n", store)
+	default:
+		fmt.Fprintf(os.Stderr, "pvesm: storage does not exist\n")
+		return 2
+	}
+	return 0
+}
+
+// nix: `nix build .#lxc-template` prints a directory with an image in it.
+func nix(args []string) int {
+	if args[len(args)-1] != ".#lxc-template" {
+		return die("nix: unexpected %v", args)
+	}
+	out := filepath.Join(dir, "nixout")
+	os.MkdirAll(filepath.Join(out, "tarball"), 0o700)
+	os.WriteFile(filepath.Join(out, "tarball", "nixos-image-stub.tar.xz"), []byte(strings.Repeat("stub image ", 50000)), 0o600)
+	fmt.Println(out)
+	return 0
 }
 
 func pct(args []string) int {
@@ -333,6 +415,10 @@ func pct(args []string) int {
 	if args[0] == "create" {
 		if _, ok := loadCT(id); ok {
 			return die("pct create: %s exists", id)
+		}
+		if st, err := os.Stat(templatePath(args[2])); err != nil || st.Size() == 0 {
+			fmt.Fprintf(os.Stderr, "unable to create CT %s - volume '%s' does not exist\n", id, args[2])
+			return 255
 		}
 		name := ""
 		for i, a := range args {
@@ -363,6 +449,16 @@ func pct(args []string) int {
 	case "start":
 		c.Status = "running"
 		writeJSON(ctPath(id), c)
+	case "set":
+		var cur []string
+		readJSON(filepath.Join(dir, "created", id+".json"), &cur)
+		unmap := strings.NewReplacer(filepath.Join(dir, "nodes", node, "nas"), "/mnt/nas")
+		for _, a := range args[2:] {
+			cur = append(cur, unmap.Replace(a))
+		}
+		writeJSON(filepath.Join(dir, "created", id+".json"), cur)
+	case "reboot":
+		appendLine("reboots.log", id)
 	case "status":
 		fmt.Printf("status: %s\n", c.Status)
 	case "push":
@@ -417,6 +513,19 @@ func inContainer(c ct, id, inner string) int {
 		ref := strings.Trim(strings.TrimPrefix(inner, "nixos-rebuild switch --flake "), "'")
 		os.WriteFile(ctfs(id, "/rebuilt-from"), []byte(ref), 0o600)
 		fmt.Printf("stub: building the system configuration %s...\n", ref)
+		// STUB_REBUILD_LINES=n: a rebuild that prints n lines, one every
+		// STUB_REBUILD_MS milliseconds (default 50), so a UI can be seen
+		// streaming it and can cancel it part-way.
+		if n, _ := strconv.Atoi(os.Getenv("STUB_REBUILD_LINES")); n > 0 {
+			ms, _ := strconv.Atoi(os.Getenv("STUB_REBUILD_MS"))
+			if ms <= 0 {
+				ms = 50
+			}
+			for i := 1; i <= n; i++ {
+				fmt.Printf("building '/nix/store/%032d-unit-%d.drv'...\n", i, i)
+				time.Sleep(time.Duration(ms) * time.Millisecond)
+			}
+		}
 		if strings.HasPrefix(ref, "path:") {
 			if _, err := os.Stat(ctfs(id, "/root/nixos-configs/extracted")); err != nil {
 				return die("rebuild from path: but no checkout was extracted")
@@ -431,7 +540,18 @@ func inContainer(c ct, id, inner string) int {
 	case strings.HasPrefix(inner, "systemctl restart "):
 	case inner == "tailscale status --json --peers=false":
 		fmt.Printf(`{"BackendState":%q,"Self":{"DNSName":"%s.tailnet.invalid."}}`+"\n", tsState(id), c.Name)
-	case inner == "headscale preauthkeys create --tags tag:services --expiration 10m -o json":
+	case strings.HasPrefix(inner, "tr -d '\\n' </etc/nixlxc/host.json"):
+		b, _ := os.ReadFile(ctfs(id, "/etc/nixlxc/host.json"))
+		fmt.Printf("%s\ntcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:((\"sshd\",pid=3,fd=6))\ntcp LISTEN 0 128 *:4533 *:* users:((\"navidrome\",pid=4,fd=6))\n--units\n3\tsshd.service\tSSH Daemon\n4\tnavidrome.service\tNavidrome Media Server\n", b)
+	case inner == "hostname -F /etc/hostname":
+	case strings.HasPrefix(inner, "curl -fsS --max-time 15 "):
+		key := "mkey:here"
+		if !strings.Contains(inner, "http://127.0.0.1:8080/key?v=138") && os.Getenv("STUB_OTHER_HEADSCALE") == "1" {
+			key = "mkey:elsewhere"
+		}
+		fmt.Printf(`{"publicKey":%q}`+"\n", key)
+	case inner == "headscale preauthkeys create --tags tag:services --expiration 10m -o json",
+		inner == "headscale preauthkeys create --tags tag:services --expiration 2h -o json":
 		if c.Name != "headscale" {
 			return die("minting outside the headscale container")
 		}
@@ -471,8 +591,11 @@ func inContainer(c ct, id, inner string) int {
 		if err != nil || !strings.Contains(string(out), "flake.nix") {
 			return die("checkout tarball missing or not a tar of the repo")
 		}
-		os.Remove(tarball)
 		os.MkdirAll(ctfs(id, "/root/nixos-configs"), 0o700)
+		if err := exec.Command("tar", "-xf", tarball, "-C", ctfs(id, "/root/nixos-configs")).Run(); err != nil {
+			return die("unpacking the checkout: %v", err)
+		}
+		os.Remove(tarball)
 		os.WriteFile(ctfs(id, "/root/nixos-configs/extracted"), out, 0o600)
 	default:
 		return die("unknown container command: %s", inner)
@@ -522,6 +645,9 @@ func pass(args []string) int {
 	}
 	if args[0] == "login" {
 		role := ""
+		if os.Getenv("PROTON_PASS_PERSONAL_ACCESS_TOKEN") == "" {
+			return webLogin(sess)
+		}
 		switch os.Getenv("PROTON_PASS_PERSONAL_ACCESS_TOKEN") {
 		case stubCfg("viewer"):
 			role = "viewer"
@@ -610,9 +736,10 @@ func pass(args []string) int {
 		if it == nil {
 			return 1
 		}
-		var fs []map[string]string
+		var fs []map[string]any
 		for _, f := range it.Fields {
-			fs = append(fs, map[string]string{"name": f.Name, "type": f.Type})
+			kind := strings.ToUpper(f.Type[:1]) + f.Type[1:]
+			fs = append(fs, map[string]any{"name": f.Name, "content": map[string]string{kind: f.Value}})
 		}
 		b, _ := json.Marshal(map[string]any{"item": map[string]any{"id": it.ID, "title": it.Title, "content": map[string]any{"extra_fields": fs}}})
 		fmt.Println(string(b))
@@ -635,11 +762,12 @@ func pass(args []string) int {
 		if err := json.Unmarshal(b, &tmpl); err != nil {
 			return die("item create: bad JSON")
 		}
-		it := vitem{ID: fmt.Sprintf("item-%d", len(items)+100), Title: tmpl.Title, Vault: flag("--vault-name"), ShareID: "share-1"}
+		it := vitem{ID: fmt.Sprintf("item-%d", time.Now().UnixNano()), Title: tmpl.Title, Vault: flag("--vault-name"), ShareID: "share-1"}
 		for _, f := range tmpl.ExtraFields {
 			it.Fields = append(it.Fields, vfield{f.Title, f.Kind, f.Value})
 		}
 		writeJSON(filepath.Join(dir, "vault", it.ID+".json"), it)
+		fmt.Println(it.ID)
 	case args[0] == "item" && len(args) > 1 && args[1] == "delete":
 		if role != "editor" {
 			return 1
@@ -653,6 +781,21 @@ func pass(args []string) int {
 	default:
 		return die("pass-cli: unexpected %v", args)
 	}
+	return 0
+}
+
+// webLogin: pass-cli's browser login. It prints the link, then asks for the
+// extra password on the terminal; the stub's is 's "extra".
+func webLogin(sess string) int {
+	fmt.Printf("\nPlease open the following URL in your browser to complete authentication:\n\nhttps://account.example.invalid/desktop/login?x=1\n\nWaiting for authentication to complete...\n")
+	fmt.Print("Enter Pass extra password: ")
+	pw, err := term.ReadPassword(int(os.Stdin.Fd()))
+	fmt.Println()
+	if err != nil || string(pw) != stubCfg("extra") {
+		fmt.Fprintln(os.Stderr, "Error: wrong extra password")
+		return 1
+	}
+	os.WriteFile(sess, []byte("editor"), 0o600)
 	return 0
 }
 
@@ -671,5 +814,201 @@ func git(args []string) int {
 	if err := syscall.Exec(real, append([]string{"git"}, args...), os.Environ()); err != nil {
 		return die("exec git: %v", err)
 	}
+	return 0
+}
+
+// --- container config -----------------------------------------------------------
+
+var reCTConfig = regexp.MustCompile(`^get /nodes/([a-z0-9-]+)/lxc/([0-9]+)/config --output-format json$`)
+
+// ctConfig: the container's config, with the mpN entries it was created with.
+func ctConfig(node, id string) int {
+	c, ok := loadCT(id)
+	if !ok || c.Node != node {
+		fmt.Fprintf(os.Stderr, "Configuration file 'nodes/%s/lxc/%s.conf' does not exist\n", node, id)
+		return 2
+	}
+	cfg := map[string]string{"hostname": c.Name, "ostype": "unmanaged"}
+	var args []string
+	readJSON(filepath.Join(dir, "created", id+".json"), &args)
+	for i, a := range args {
+		if strings.HasPrefix(a, "--mp") && i+1 < len(args) {
+			cfg[strings.TrimPrefix(a, "--")] = args[i+1]
+		}
+	}
+	b, _ := json.Marshal(cfg)
+	fmt.Println(string(b))
+	return 0
+}
+
+// --- NAS ------------------------------------------------------------------------
+// The NAS is $STUB_DIR/nasfs/<export path>. An export that exists there can
+// be mounted; mounting replaces the node's (empty) local folder with a
+// symlink to it, so every node that mounts it sees the same files, as with
+// NFS. <export>/.mounted holds "<source> <fstype>" for findmnt and marks the
+// mount for mountpoint. STUB_NAS_RO=<export path> makes that export
+// read-only; STUB_SHOWMOUNT_FAIL=1 makes showmount fail.
+
+func nasDir(export string) string { return filepath.Join(dir, "nasfs", export) }
+
+func unitField(unit, key string) string {
+	b, _ := os.ReadFile(filepath.Join(dir, "nodes", os.Getenv("STUB_NODE"), "systemd", unit))
+	for _, l := range strings.Split(string(b), "\n") {
+		if v, ok := strings.CutPrefix(l, key+"="); ok {
+			return v
+		}
+	}
+	return ""
+}
+
+func systemctl(args []string) int {
+	if len(args) == 0 {
+		return die("systemctl without arguments")
+	}
+	switch args[0] {
+	case "daemon-reload", "enable":
+		return 0
+	case "is-active":
+		where := unitField(args[len(args)-1], "Where")
+		if _, err := os.Stat(filepath.Join(where, ".mounted")); where != "" && err == nil {
+			return 0
+		}
+		return 3
+	case "start", "restart":
+		unit := args[1]
+		what, where := unitField(unit, "What"), unitField(unit, "Where")
+		_, export, ok := strings.Cut(what, ":")
+		if !ok || where == "" {
+			return die("systemctl %s: unit %s not found or incomplete", args[0], unit)
+		}
+		src := nasDir(export)
+		if st, err := os.Stat(src); err != nil || !st.IsDir() {
+			fmt.Fprintf(os.Stderr, "mount.nfs: access denied by server while mounting %s\n", what)
+			return 1
+		}
+		if fi, err := os.Lstat(where); err == nil {
+			if fi.Mode()&os.ModeSymlink != 0 || fi.IsDir() {
+				if err := os.Remove(where); err != nil {
+					return die("systemctl %s: %v", args[0], err)
+				}
+			}
+		}
+		if err := os.Symlink(src, where); err != nil {
+			return die("systemctl %s: %v", args[0], err)
+		}
+		os.WriteFile(filepath.Join(src, ".mounted"), []byte(what+" nfs4"), 0o644)
+		return 0
+	}
+	return die("systemctl: unexpected %v", args)
+}
+
+func findmnt(args []string) int {
+	col, mp, target := "", "", ""
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "-n", "-r":
+		case "-o":
+			i++
+			col = args[i]
+		case "--mountpoint":
+			i++
+			mp = args[i]
+		case "-T":
+			i++
+			target = args[i]
+		default:
+			return die("findmnt: unexpected %v", args)
+		}
+	}
+	at := ""
+	switch {
+	case mp != "":
+		if _, err := os.Stat(filepath.Join(mp, ".mounted")); err != nil {
+			return 1
+		}
+		at = mp
+	case target != "":
+		p := target
+		if p == "." {
+			p = os.Getenv("PWD")
+		}
+		for d := p; ; d = filepath.Dir(d) {
+			if _, err := os.Stat(filepath.Join(d, ".mounted")); err == nil {
+				at = d
+				break
+			}
+			if d == "/" || d == "." {
+				break
+			}
+		}
+	default:
+		return die("findmnt without --mountpoint or -T")
+	}
+	t, src, fs := "/", "/dev/sda1", "ext4"
+	if at != "" {
+		b, _ := os.ReadFile(filepath.Join(at, ".mounted"))
+		f := strings.Fields(string(b))
+		if len(f) != 2 {
+			return die("findmnt: bad .mounted in %s", at)
+		}
+		t, src, fs = at, f[0], f[1]
+	}
+	switch col {
+	case "TARGET":
+		fmt.Println(t)
+	case "SOURCE":
+		fmt.Println(src)
+	case "FSTYPE":
+		fmt.Println(fs)
+	default:
+		return die("findmnt: unexpected column %s", col)
+	}
+	return 0
+}
+
+func touch(args []string) int {
+	for _, a := range args {
+		if a == "--" {
+			continue
+		}
+		p := a
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(os.Getenv("PWD"), p)
+		}
+		if ro := os.Getenv("STUB_NAS_RO"); ro != "" {
+			d, _ := filepath.EvalSymlinks(filepath.Dir(p))
+			r, _ := filepath.EvalSymlinks(nasDir(ro))
+			if d != "" && d == r {
+				fmt.Fprintf(os.Stderr, "touch: cannot touch '%s': Read-only file system\n", a)
+				return 1
+			}
+		}
+		appendLine("touch.log", map[string]string{"node": os.Getenv("STUB_NODE"), "path": p})
+		f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY, 0o644)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "touch: cannot touch '%s': Permission denied\n", a)
+			return 1
+		}
+		f.Close()
+	}
+	return 0
+}
+
+func showmount(args []string) int {
+	if len(args) != 2 || args[0] != "-e" {
+		return die("showmount: unexpected %v", args)
+	}
+	if os.Getenv("STUB_SHOWMOUNT_FAIL") == "1" {
+		fmt.Fprintf(os.Stderr, "clnt_create: RPC: Program not registered\n")
+		return 1
+	}
+	fmt.Printf("Export list for %s:\n", args[1])
+	root := filepath.Join(dir, "nasfs")
+	filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && d.Name() == ".mounted" {
+			fmt.Printf("%s 192.0.2.0/24\n", strings.TrimPrefix(filepath.Dir(p), root))
+		}
+		return nil
+	})
 	return 0
 }

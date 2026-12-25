@@ -4,78 +4,112 @@ package main
 // nixosConfigurations.<host>. Port of deploy-lxc.sh.
 //
 // Order matters: every selected host's secrets are rendered BEFORE anything
-// is created (one token prompt), so a bad token or reference stops the run
-// with nothing half-made. headscale goes first. The tailnet join comes last
-// per host and only warns on failure.
+// is created, so a bad token or reference stops the run with nothing
+// half-made. headscale goes first. The tailnet join comes last per host and
+// only warns on failure.
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/KleinDev0/NixOS/cli/state"
+	"github.com/KleinDev0/NixOS/cli/tui"
 )
 
 type rebuildSource struct {
 	mode      string // "github" or "local"
 	flakeBase string
+	rev       string // the commit, or the snapshot of the checkout, to build
+	why       string // local: why it isn't built from GitHub
+	// unpushed: files the container's system is built from that differ from
+	// the default branch on GitHub.
+	unpushed []string
 }
 
-// decideRebuildSource: public repo -> github:<owner>/<repo>/<HEAD> (HEAD
-// must be pushed); otherwise a `git archive HEAD` of this checkout is
-// streamed into the container and built from path:.
-func decideRebuildSource(r *Repo) (rebuildSource, error) {
+// decideRebuildSource: a clean checkout whose commit is on the public repo is
+// built from github:<owner>/<repo>/<commit>. Anything else is built from the
+// checkout as it is on disk: a snapshot of it is streamed into the container.
+func decideRebuildSource(ctx context.Context, r *Repo, hosts []string) (rebuildSource, error) {
+	src := rebuildSource{mode: "local", flakeBase: "path:/root/nixos-configs"}
 	if err := requireCmds("git"); err != nil {
-		return rebuildSource{}, err
+		return src, err
 	}
-	git := func(o cmdOpts, args ...string) error {
-		o.dir = r.Root
-		return runCmd("git", args, o)
+	git := func(args ...string) (string, error) {
+		var out bytes.Buffer
+		// git never asks: no terminal prompt for credentials.
+		err := runCmd("git", args, cmdOpts{ctx: ctx, dir: r.Root, stdout: &out, stderr: io.Discard, env: append(scrubbedEnv(), "GIT_TERMINAL_PROMPT=0")})
+		return strings.TrimSpace(out.String()), err
 	}
-	var out bytes.Buffer
-	if err := git(cmdOpts{stdout: &out}, "rev-parse", "HEAD"); err != nil {
-		return rebuildSource{}, fmt.Errorf("git rev-parse HEAD failed in %s", r.Root)
+	head, err := git("rev-parse", "HEAD")
+	if err != nil {
+		return src, fmt.Errorf("git rev-parse HEAD failed in %s", r.Root)
 	}
-	rev := strings.TrimSpace(out.String())
-	out.Reset()
-	if err := git(cmdOpts{stdout: &out}, "status", "--porcelain"); err != nil {
-		return rebuildSource{}, fmt.Errorf("git status failed in %s", r.Root)
+	changed, err := git("status", "--porcelain", "--untracked-files=no")
+	if errors.Is(err, errCancelled) {
+		return src, err
 	}
-	if strings.TrimSpace(out.String()) != "" {
-		return rebuildSource{}, fmt.Errorf("uncommitted changes in %s. Commit them, or stash to deploy HEAD", r.Root)
+	if err != nil {
+		return src, fmt.Errorf("git status failed in %s", r.Root)
 	}
-	// Anonymous probe: succeeds only if the repo is public. No credentials.
-	env := append(scrubbedEnv(), "GIT_TERMINAL_PROMPT=0")
-	probe := git(cmdOpts{env: env, stderr: io.Discard}, "-c", "credential.helper=", "ls-remote", "--exit-code",
-		"https://github.com/"+githubRepo+".git", "HEAD")
-	var src rebuildSource
-	if probe == nil {
-		if err := git(cmdOpts{}, "fetch", "--quiet", "origin"); err != nil {
-			return rebuildSource{}, fmt.Errorf("git fetch failed")
+	if changed != "" {
+		// A commit object holding the tracked files as they are now. No
+		// branch, stash or file is touched.
+		snap, err := git("-c", "user.name=nixlxc", "-c", "user.email=nixlxc@localhost", "stash", "create")
+		if errors.Is(err, errCancelled) {
+			return src, err
 		}
-		out.Reset()
-		_ = git(cmdOpts{stdout: &out}, "branch", "-r", "--contains", rev)
-		if strings.TrimSpace(out.String()) == "" {
-			return rebuildSource{}, fmt.Errorf("commit %s is not on GitHub yet. Push it first", rev)
+		if err != nil || snap == "" {
+			return src, fmt.Errorf("git could not take a snapshot of %s. Is a merge unfinished there?", r.Root)
 		}
-		src = rebuildSource{"github", "github:" + githubRepo + "/" + rev}
+		src.rev, src.why = snap, "it has changes that are not committed"
 	} else {
-		src = rebuildSource{"local", "path:/root/nixos-configs"}
+		src.rev = head
+		// Anonymous probe: succeeds only if the repo is public. No credentials.
+		_, err := git("-c", "credential.helper=", "ls-remote", "--exit-code", "https://github.com/"+githubRepo+".git", "HEAD")
+		if err == nil {
+			_, _ = git("fetch", "--quiet", "origin")
+			on, _ := git("branch", "-r", "--contains", head)
+			if on != "" {
+				src.mode, src.flakeBase = "github", "github:"+githubRepo+"/"+head
+			} else {
+				src.why = "its commit is not on GitHub"
+			}
+		} else {
+			src.why = "the repo can't be read on GitHub without a login"
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return src, errCancelled
+		}
 	}
-	logf("rebuild source: %s (%s)", src.mode, src.flakeBase)
+	args := []string{"diff", "--name-only", "origin/HEAD", src.rev, "--", "flake.nix", "flake.lock", "site.nix", "modules"}
+	for _, h := range hosts {
+		args = append(args, "hosts/"+h)
+	}
+	if out, err := git(args...); err == nil && out != "" {
+		src.unpushed = strings.Split(out, "\n")
+	}
 	return src, nil
 }
 
-// pushCheckout streams `git archive HEAD` (tracked files only, no .git, no
-// credentials) into the container and unpacks it at /root/nixos-configs.
-func (a *App) pushCheckout(cl *Cluster, vmid string) error {
+// pushCheckout streams `git archive` of the snapshot (tracked files only, no
+// .git, no credentials) into the container and unpacks it at
+// /root/nixos-configs.
+func pushCheckout(r *Repo, cl *Cluster, vmid, rev string) error {
 	node, err := cl.nodeOf(vmid)
 	if err != nil {
 		return err
 	}
 	var tar bytes.Buffer
-	if err := runCmd("git", []string{"archive", "--format=tar", "HEAD"}, cmdOpts{stdout: &tar, dir: a.repo.Root}); err != nil {
+	if err := runCmd("git", []string{"archive", "--format=tar", rev}, cmdOpts{stdout: &tar, dir: r.Root}); err != nil {
 		return fmt.Errorf("git archive failed")
 	}
 	script := `umask 077
@@ -90,67 +124,196 @@ cat >"$f" && pct push "$1" "$f" /root/nixos-configs.tar --perms 600`
 }
 
 // preflight: non-secret checks on the target node before anything is asked
-// or created: the template volume and the host's NAS mounts (with marker).
-func (a *App) preflight(cl *Cluster, node, host string, c ContainerConf) error {
-	if err := cl.run(node, shjoin("pvesm", "path", c["TEMPLATE"]), cmdOpts{stderr: io.Discard}); err != nil {
-		if _, ok := err.(interface{ ExitCode() int }); !ok {
+// or created: the storages, the network bridge, the base image, and the
+// host's NAS mounts (mounted from the right export, marker visible). Blockers
+// say what to fix. upload is the path the base image has to be uploaded to,
+// when it isn't on the node yet.
+func preflight(ctx context.Context, cl *Cluster, cfg *Config, node, host string, c ContainerConf) (blockers []string, upload string, err error) {
+	// pvesm path only says where a volume would be, not whether it is there.
+	script := `p=$(pvesm path "$1" 2>/dev/null) || p=
+case $p in /*) echo "path=$p"; [ ! -s "$p" ] || echo "present=yes" ;; esac
+pvesm status --content rootdir 2>/dev/null | awk 'NR > 1 && $3 == "active" { print "store=" $1 }'
+[ ! -d "/sys/class/net/$2" ] || echo "bridge=yes"`
+	out, err := cl.outputCtx(ctx, node, shjoin("bash", "-c", script, "nixlxc-preflight", c["TEMPLATE"], c["BRIDGE"]))
+	if err != nil {
+		return nil, "", err
+	}
+	got := map[string]string{}
+	var stores []string
+	for _, l := range strings.Split(string(out), "\n") {
+		k, v, _ := strings.Cut(l, "=")
+		got[k] = v
+		if k == "store" {
+			stores = append(stores, printable(v))
+		}
+	}
+	conf := "hosts/" + host + "/container.conf"
+	switch {
+	case got["path"] == "":
+		blockers = append(blockers, fmt.Sprintf("%s: %s has no usable storage for the base image %s. Set TEMPLATE in %s to a storage it has.", host, node, c["TEMPLATE"], conf))
+	case got["present"] == "yes":
+	case strings.HasSuffix(c["TEMPLATE"], ":vztmpl/"+baseImageFile):
+		upload = got["path"]
+	default:
+		blockers = append(blockers, fmt.Sprintf("%s: the container template %s isn't on %s. Upload it there, or remove TEMPLATE from %s to use the image nixlxc builds.", host, c["TEMPLATE"], node, conf))
+	}
+	// An empty list means the reply wasn't understood; pct create will tell.
+	if len(stores) > 0 && !contains(stores, c["STORAGE"]) {
+		blockers = append(blockers, fmt.Sprintf("%s: %s has no active storage called %s that can hold container disks. Set STORAGE in %s to one it has: %s.", host, node, c["STORAGE"], conf, strings.Join(stores, ", ")))
+	}
+	if got["bridge"] != "yes" {
+		blockers = append(blockers, fmt.Sprintf("%s: %s has no network bridge called %s. Set BRIDGE in %s to one it has.", host, node, c["BRIDGE"], conf))
+	}
+	nas, err := nasPreflight(ctx, cl, cfg, node, host, c)
+	return append(blockers, nas...), upload, err
+}
+
+// nasPreflight: whether the host's NAS datasets are ready on the node.
+func nasPreflight(ctx context.Context, cl *Cluster, cfg *Config, node, host string, c ContainerConf) (blockers []string, err error) {
+	var apps []string
+	for _, u := range nasUses(host, c) {
+		apps = append(apps, u.App)
+	}
+	if len(apps) == 0 {
+		return nil, nil
+	}
+	rows, err := probeNode(ctx, cl, node, apps)
+	if err != nil {
+		return nil, err
+	}
+	for _, app := range apps {
+		ex := nasExpectFor(cfg, app)
+		s := nasNodeState(node, rows[app], ex)
+		switch {
+		case !s.Mounted:
+			blockers = append(blockers, fmt.Sprintf("%s: %s is not mounted on %s. Set up the NAS mounts first (the NAS tab, or nixlxc nas).", host, ex.Where, node))
+		case !s.SourceMatches:
+			blockers = append(blockers, fmt.Sprintf("%s: %s Set up the NAS mounts again so it is mounted from the right export (the NAS tab, or nixlxc nas).", host, s.Problem))
+		case s.Marker != state.Yes:
+			blockers = append(blockers, fmt.Sprintf("%s: %s is mounted on %s but its %s marker isn't visible. Let nixlxc create it (the NAS tab, or nixlxc nas). If the marker already exists on the NAS, check the share's Mapall User and Group (docs/deploy.md).", host, ex.Where, node, nasMarker))
+		}
+	}
+	return blockers, nil
+}
+
+// baseImageFile: the image this repo builds (.#lxc-template), as it is named
+// on the nodes.
+const baseImageFile = "nixos-lxc-template.tar.xz"
+
+// uploadBaseImage builds the base image on this machine and copies it to the
+// node, as the template volume volid.
+func uploadBaseImage(r *Repo, cl *Cluster, node, volid string) error {
+	stepf("Building the base image on this machine")
+	var out bytes.Buffer
+	if err := runCmd("nix", []string{"--extra-experimental-features", "nix-command flakes", "build", "--no-link", "--print-out-paths", ".#lxc-template"}, cmdOpts{dir: r.Root, stdout: &out}); err != nil {
+		if errors.Is(err, errCancelled) {
 			return err
 		}
-		return fmt.Errorf("%s: template not found on %s: %s (see docs/deploy.md, 'Build the template and upload it')", host, node, c["TEMPLATE"])
+		return errors.New("building the base image failed (nix build .#lxc-template). Nothing was created")
 	}
-	for _, src := range c.NASSources() {
-		script := `mountpoint -q "$1" || exit 3; test -e "$1/$2" || exit 4`
-		err := cl.run(node, shjoin("bash", "-c", script, "nixlxc-nas", src, nasMarker), cmdOpts{})
-		if ee, ok := err.(interface{ ExitCode() int }); ok {
-			switch ee.ExitCode() {
-			case 3:
-				return fmt.Errorf("%s: %s is not mounted on %s. Run `nixlxc nas` (see docs/deploy.md)", host, src, node)
-			case 4:
-				return fmt.Errorf("%s: %s is mounted on %s but has no %s marker (or root can't see it). Check the NFS share's Mapall User/Group (docs/deploy.md), then create it on the NAS once if missing: touch <dataset>/%s", host, src, node, nasMarker, nasMarker)
-			}
-		}
-		if err != nil {
+	files, _ := filepath.Glob(filepath.Join(strings.TrimSpace(out.String()), "tarball", "*.tar.xz"))
+	if len(files) != 1 {
+		return errors.New("nix build .#lxc-template did not produce exactly one image. Nothing was created")
+	}
+	f, err := os.Open(files[0])
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	sum := sha256.New()
+	size, err := io.Copy(sum, f)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	stepf("Uploading the base image to %s", node)
+	logf("%d MB, to %s", size/1000000, volid)
+	// Into a temporary file first, checked, then moved into place: a broken
+	// upload never looks like an image.
+	script := `umask 022
+p=$(pvesm path "$1") || exit 1
+case $p in /*) ;; *) echo "no path for $1" >&2; exit 1 ;; esac
+mkdir -p "${p%/*}" && t=$(mktemp "$p.XXXXXXXX") || exit 1
+trap 'rm -f -- "$t"' EXIT
+trap 'exit 129' HUP INT TERM PIPE
+cat >"$t" || exit 1
+[ "$(sha256sum <"$t")" = "$2  -" ] || { echo "the copy did not arrive complete" >&2; exit 1; }
+chmod 644 "$t" && mv -f -- "$t" "$p"`
+	var e bytes.Buffer
+	if err := cl.run(node, shjoin("bash", "-c", script, "nixlxc-image", volid, hex.EncodeToString(sum.Sum(nil))), cmdOpts{stdin: &uploadProgress{r: f, size: size}, stderr: &e}); err != nil {
+		if errors.Is(err, errCancelled) {
 			return err
 		}
+		return fmt.Errorf("uploading the base image to %s failed: %s. Nothing was created", node, lastLine(e.String()))
 	}
+	logf("the base image is on %s now; later deploys there reuse it", node)
 	return nil
 }
 
-// nodeChecks: what the target node itself needs.
-func nodeChecks(cl *Cluster, node string) error {
-	script := `for c in pct pvesh pvesm mountpoint; do command -v "$c" >/dev/null || { echo "missing: $c" >&2; exit 3; }; done
-test -e /dev/net/tun || { echo "/dev/net/tun missing" >&2; exit 4; }`
-	if err := cl.run(node, shjoin("bash", "-c", script), cmdOpts{}); err != nil {
-		return fmt.Errorf("%s is not ready for containers (see the message above): %w", node, err)
-	}
-	return nil
+// uploadProgress logs every quarter of the way.
+type uploadProgress struct {
+	r          io.Reader
+	size, sent int64
+	quarters   int64
 }
 
-func (a *App) waitRunning(cl *Cluster, node, vmid string) error {
+func (u *uploadProgress) Read(b []byte) (int, error) {
+	n, err := u.r.Read(b)
+	u.sent += int64(n)
+	if q := u.sent * 4 / max(u.size, 1); q > u.quarters && q < 4 {
+		u.quarters = q
+		logf("%d%% sent", q*25)
+	}
+	return n, err
+}
+
+// nodeChecks: what the target node itself needs. blocker is set when the
+// node isn't ready.
+func nodeChecks(ctx context.Context, cl *Cluster, node string) (string, error) {
+	script := `for c in pct pvesh pvesm mountpoint findmnt; do command -v "$c" >/dev/null || { echo "the command $c is missing"; exit 3; }; done
+test -e /dev/net/tun || { echo "/dev/net/tun is missing"; exit 3; }`
+	var out bytes.Buffer
+	err := cl.run(node, shjoin("bash", "-c", script), cmdOpts{ctx: ctx, stdout: &out, stderr: io.Discard})
+	var ee interface{ ExitCode() int }
+	if errors.As(err, &ee) && ee.ExitCode() == 3 {
+		return fmt.Sprintf("%s is not ready for containers: %s.", node, lastLine(out.String())), nil
+	}
+	return "", err
+}
+
+func waitRunning(cl *Cluster, node, vmid string) error {
 	for i := 0; i < 30; i++ {
 		out, err := cl.output(node, shjoin("pct", "status", vmid))
 		if err == nil && strings.Contains(string(out), "status: running") {
 			return nil
 		}
-		sleep(2 * time.Second)
+		if opCancelled() {
+			return errCancelled
+		}
+		sleepOp(2 * time.Second)
 	}
 	return fmt.Errorf("container %s did not reach 'running'", vmid)
 }
 
-func (a *App) waitDNS(cl *Cluster, vmid string) error {
+func waitDNS(cl *Cluster, vmid string) error {
 	logf("waiting for network and DNS inside %s", vmid)
 	for i := 0; i < 60; i++ {
-		if cl.ctExec(vmid, "getent hosts github.com && getent hosts cache.nixos.org", cmdOpts{stderr: io.Discard}) == nil {
+		if cl.ctExec(vmid, "getent hosts github.com && getent hosts cache.nixos.org", cmdOpts{stdout: io.Discard, stderr: io.Discard}) == nil {
 			return nil
 		}
-		sleep(3 * time.Second)
+		if opCancelled() {
+			return errCancelled
+		}
+		sleepOp(3 * time.Second)
 	}
 	return fmt.Errorf("no working DNS inside container %s after 3 minutes (check bridge/VLAN/DHCP)", vmid)
 }
 
 // pushSecrets: the host's rendered files into /var/lib/secrets (0600, root).
-func (a *App) pushSecrets(cl *Cluster, p *PassSession, host, vmid string) error {
-	svcs := p.rendered[host]
+func pushSecrets(cl *Cluster, rs *renderSet, host, vmid string) error {
+	svcs := rs.svcs[host]
 	if len(svcs) == 0 {
 		return nil
 	}
@@ -160,7 +323,7 @@ func (a *App) pushSecrets(cl *Cluster, p *PassSession, host, vmid string) error 
 	}
 	for _, svc := range svcs {
 		logf("%s: pushing %s.env", host, svc)
-		f, err := os.Open(p.renderedFile(host, svc))
+		f, err := os.Open(rs.file(host, svc))
 		if err != nil {
 			return err
 		}
@@ -183,13 +346,14 @@ const (
 	adminKeysDirCT  = "/var/lib/ssh-authorized-keys"
 	tailnetTags     = "tag:services"
 	preauthKeyTTL   = "10m"
+	deployKeyTTL    = "2h" // made before the build, used after it
 	keyFileInCT     = secretsDirInCT + "/tailscale-authkey"
 	headscaleEnvCT  = secretsDirInCT + "/headscale.env"
 	headscaleURLVar = "HEADSCALE_SERVER_URL"
 )
 
-func requireAdminRendered(p *PassSession, host string) error {
-	for _, s := range p.rendered[host] {
+func requireAdminRendered(rs *renderSet, host string) error {
+	for _, s := range rs.svcs[host] {
 		if s == adminSSHSvc {
 			return nil
 		}
@@ -206,166 +370,57 @@ func installAdminSSH(cl *Cluster, vmid string) error {
 	return cl.ctExec(vmid, "systemctl is-active --quiet "+adminSSHSvc+".service && find "+adminKeysDirCT+" -maxdepth 1 -type f -size +0 | grep -q .", cmdOpts{stderr: io.Discard})
 }
 
-// --- the command --------------------------------------------------------------
+// --- the plan -------------------------------------------------------------------
 
-func (a *App) statusLine(cl *Cluster, host string) (string, bool, error) {
-	ct, ok, err := cl.find(host)
-	if err != nil || !ok {
-		return "", ok, err
-	}
-	return fmt.Sprintf("deployed as container %s on %s (%s)", ct.VMID, ct.Node, ct.Status), true, nil
-}
-
-// chooseHostsToDeploy: every deployable host and its status across the
-// cluster. Deployed hosts can't be picked.
-func (a *App) chooseHostsToDeploy(cl *Cluster) ([]string, error) {
-	hosts, err := a.repo.Hosts()
-	if err != nil {
-		return nil, err
-	}
-	if len(hosts) == 0 {
-		return nil, fmt.Errorf("no hosts in %s/hosts", a.repo.Root)
-	}
-	var items []item
-	open := 0
+func (b *backend) PlanDeploy(ctx context.Context, hosts []string, node string) (state.Plan, error) {
+	p := state.Plan{Title: "Deploy"}
 	for _, h := range hosts {
-		st, deployed, err := a.statusLine(cl, h)
-		if err != nil {
-			return nil, err
-		}
-		if !deployed {
-			st = "not deployed"
-			open++
-		}
-		items = append(items, item{label: h, detail: st, disabled: deployed})
-	}
-	if open == 0 {
-		printList(items)
-		logf("everything is already deployed, so there's nothing to do")
-		return nil, nil
-	}
-	sel, err := pickMany("Which hosts would you like to deploy? (Hosts that are already deployed can't be picked.)", items)
-	if err != nil || sel == nil {
-		return nil, err
-	}
-	var out []string
-	for _, i := range sel {
-		out = append(out, hosts[i])
-	}
-	return out, nil
-}
-
-func (a *App) chooseNode(cl *Cluster, nodes []Node) (string, error) {
-	var items []item
-	var names []string
-	for _, n := range nodes {
-		d := "online"
-		if !n.Online {
-			d = "offline"
-		}
-		if n.Name == cl.entryNode {
-			d += ", your entry node"
-		}
-		items = append(items, item{label: n.Name, detail: d, disabled: !n.Online})
-		names = append(names, n.Name)
-	}
-	if len(names) == 1 {
-		return names[0], nil
-	}
-	fmt.Fprintf(os.Stderr, "\n  You can migrate containers later, so this only decides where they start out.\n")
-	i, err := pickOne("Which node should the containers be created on?", items, "use "+cl.entryNode)
-	if err != nil {
-		return "", err
-	}
-	if i < 0 {
-		return cl.entryNode, nil
-	}
-	return names[i], nil
-}
-
-// cmdDeploy: nixlxc deploy [--node N] [host...]
-func (a *App) cmdDeploy(args []string) error {
-	node := ""
-	var named []string
-	for i := 0; i < len(args); i++ {
-		switch {
-		case args[i] == "--node" && i+1 < len(args):
-			node = args[i+1]
-			i++
-		case strings.HasPrefix(args[i], "--node="):
-			node = strings.TrimPrefix(args[i], "--node=")
-		case strings.HasPrefix(args[i], "-"):
-			return usageErr("deploy [--node <node>] [host...]")
-		default:
-			named = append(named, args[i])
+		if err := b.repo.ValidateHost(h); err != nil {
+			return p, err
 		}
 	}
 	if node != "" && !validNode(node) {
-		return fmt.Errorf("invalid node name: %q", printable(node))
+		return p, fmt.Errorf("%q is not a valid node name", printable(node))
 	}
-	for _, h := range named {
-		if err := a.repo.ValidateHost(h); err != nil {
-			return err
-		}
-	}
-	cl, err := a.cluster()
+	cfg, _, err := b.config()
 	if err != nil {
-		return err
+		return p, err
 	}
-	if err := cl.refresh(); err != nil {
-		return err
-	}
-	nodes, err := cl.nodes()
+	cl, err := b.cluster(ctx)
 	if err != nil {
-		return err
+		return p, err
 	}
-
+	if err := cl.refreshCtx(ctx); err != nil {
+		return p, err
+	}
+	nodes, err := cl.nodesCtx(ctx)
+	if err != nil {
+		return p, err
+	}
+	ix := cl.index()
 	var wanted []string
-	if len(named) == 0 {
-		if !isTerminal() {
-			return usageErr("deploy [--node <node>] <host...>   (no terminal for the menu)")
+	for _, h := range hosts {
+		ct, ok, err := ix.Find(h)
+		switch {
+		case err != nil:
+			p.Blockers = append(p.Blockers, sentence(err.Error())+" Remove the extra containers in Proxmox first.")
+		case ok:
+			p.Warnings = append(p.Warnings, fmt.Sprintf("%s is already deployed as container %s on %s (%s), so it's skipped.", h, ct.VMID, ct.Node, ct.Status))
+		case !contains(wanted, h):
+			wanted = append(wanted, h)
 		}
-		wanted, err = a.chooseHostsToDeploy(cl)
-		if err != nil || len(wanted) == 0 {
-			return err
-		}
-		if node == "" {
-			if node, err = a.chooseNode(cl, nodes); err != nil {
-				return err
-			}
-		}
-	} else {
-		for _, h := range named {
-			st, deployed, err := a.statusLine(cl, h)
-			if err != nil {
-				return err
-			}
-			if deployed {
-				logf("%s is already %s, so it's skipped", h, st)
-				continue
-			}
-			if !contains(wanted, h) {
-				wanted = append(wanted, h)
-			}
-		}
-		if len(wanted) == 0 {
-			logf("nothing to deploy")
-			return nil
-		}
+	}
+	if len(wanted) == 0 && len(p.Blockers) == 0 {
+		p.Summary = "Nothing to deploy: every host you picked is already deployed."
+		return p, nil
 	}
 	if node == "" {
-		node = cl.entryNode
+		node = cl.entry()
 	}
 	online := false
 	for _, n := range nodes {
-		if n.Name == node && n.Online {
-			online = true
-		}
+		online = online || (n.Name == node && n.Online)
 	}
-	if !online {
-		return fmt.Errorf("node %s is not an online node of this cluster", node)
-	}
-
 	// headscale first: the others join the tailnet through it.
 	var ordered []string
 	for _, h := range wanted {
@@ -378,83 +433,265 @@ func (a *App) cmdDeploy(args []string) error {
 			ordered = append(ordered, h)
 		}
 	}
+	p.Title = fmt.Sprintf("Deploy %s on %s", strings.Join(ordered, " "), node)
+	p.Summary = "Creates a new container per host and sets it up. A host that already has a container is never touched, so this is safe to run again."
+	if !online {
+		p.Blockers = append(p.Blockers, fmt.Sprintf("%s is not an online node of this cluster. Pick another node.", node))
+		return p, nil
+	}
 
 	// Non-secret checks for every host before asking for anything.
-	src, err := decideRebuildSource(a.repo)
+	src, err := decideRebuildSource(ctx, b.repo, ordered)
 	if err != nil {
-		return err
+		return p, err
 	}
-	if err := nodeChecks(cl, node); err != nil {
-		return err
+	if w := unpushedWarning(src); w != "" {
+		p.Warnings = append(p.Warnings, w)
+	}
+	if err := cl.ensureMasterCtx(ctx, node); err != nil {
+		return p, err
+	}
+	if blocker, err := nodeChecks(ctx, cl, node); err != nil {
+		return p, err
+	} else if blocker != "" {
+		p.Blockers = append(p.Blockers, blocker)
 	}
 	confs := map[string]ContainerConf{}
 	needToken := false
+	var uploads []string // base images missing on the node
+	var imageSteps []state.PlanStep
 	for _, h := range ordered {
-		c, err := a.repo.LoadConf(h)
+		c, err := b.repo.LoadConf(h)
 		if err != nil {
-			return err
+			return p, err
 		}
 		confs[h] = c
-		if err := a.preflight(cl, node, h, c); err != nil {
-			return err
-		}
-		ts, err := a.repo.HostTemplates(h)
+		bl, upload, err := preflight(ctx, cl, cfg, node, h, c)
 		if err != nil {
-			return err
+			return p, err
+		}
+		if upload != "" && !contains(uploads, c["TEMPLATE"]) {
+			if err := requireCmds("nix"); err != nil {
+				return p, err
+			}
+			uploads = append(uploads, c["TEMPLATE"])
+			imageSteps = append(imageSteps, state.PlanStep{Target: node, Action: "Build the base image and upload it",
+				Detail: "Every container starts from it, and it isn't on " + node + " yet. It is built on this machine and copied to " + upload + " (about 270 MB). Later deploys there reuse it."})
+		}
+		p.Blockers = append(p.Blockers, bl...)
+		ts, err := b.repo.HostTemplates(h)
+		if err != nil {
+			return p, err
 		}
 		if len(ts) > 0 {
 			needToken = true
 		}
 	}
-
-	fmt.Fprintf(os.Stderr, "\n  Everything checks out. This is what will be created on %s:\n\n", node)
-	for _, h := range ordered {
-		c := confs[h]
-		fmt.Fprintf(os.Stderr, "    %-12s %s cores, %s MiB RAM, %s GiB disk on %s", h, c["CORES"], c["MEMORY"], c["DISK"], c["STORAGE"])
-		if s := c.NASSources(); len(s) > 0 {
-			fmt.Fprintf(os.Stderr, ", NAS: %s", strings.Join(s, " "))
-		}
-		fmt.Fprintln(os.Stderr)
-	}
-	fmt.Fprintln(os.Stderr)
-	if !confirm(fmt.Sprintf("  Deploy %s on %s?", strings.Join(ordered, " "), node)) {
-		logf("cancelled")
-		return nil
-	}
-
-	// Secrets for every host first: a bad token or reference stops here with
-	// nothing created.
-	var p *PassSession
 	if needToken {
-		p, err = passLogin("viewer")
-		if err != nil {
-			return err
+		p.NeedsRole = state.Viewer
+		p.Steps = append(p.Steps, state.PlanStep{Target: "Proton Pass", Action: "Read the secrets of " + strings.Join(ordered, ", "),
+			Detail: "All of them before anything is created, so a missing secret stops the deploy with nothing half made."})
+	}
+	p.Steps = append(p.Steps, imageSteps...)
+	if joins := tailnetHosts(ordered, confs); len(joins) > 0 {
+		when := "Before anything is created"
+		if contains(ordered, headscaleHost) {
+			when = "As soon as headscale runs, before the other hosts are created"
 		}
-		defer p.Close()
-		for _, h := range ordered {
-			if err := p.renderHost(a.repo, h); err != nil {
-				return err
-			}
-			if err := requireAdminRendered(p, h); err != nil {
-				return err
-			}
+		p.Steps = append(p.Steps, state.PlanStep{Target: "Tailnet", Action: "Get a single-use key for " + strings.Join(joins, ", "),
+			Detail: when + ". It is made on headscale and kept in memory. If that can't work, you are asked for one then, and not at the end."})
+	}
+	for _, h := range ordered {
+		p.Steps = append(p.Steps, deploySteps(b.repo, h, node, confs[h], src)...)
+	}
+	for _, h := range ordered {
+		if confs[h]["TAILNET"] != "yes" && b.repo.tailnetOnly(h) {
+			p.Warnings = append(p.Warnings, fmt.Sprintf("%s is set to stay off the tailnet, but its service only listens there, so nothing will be able to use it.", h))
+		}
+	}
+	if len(p.Blockers) > 0 {
+		return p, nil
+	}
+	p.Run = b.runner(func(ctx context.Context) error {
+		return b.runDeploy(ctx, cl, src, node, ordered, confs, needToken, uploads)
+	})
+	return p, nil
+}
+
+// tailnetHosts: the hosts that join the tailnet.
+func tailnetHosts(hosts []string, confs map[string]ContainerConf) (out []string) {
+	for _, h := range hosts {
+		if confs[h]["TAILNET"] == "yes" {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+// unpushedWarning: what the nightly upgrade would undo, or "".
+func unpushedWarning(src rebuildSource) string {
+	if len(src.unpushed) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("These files are not the same on GitHub: %s. The deploy uses yours, but containers upgrade themselves every night from the default branch there, which undoes whatever these change until you push it.", strings.Join(src.unpushed, ", "))
+}
+
+// rebuildSteps: how the container gets its configuration.
+func rebuildSteps(h string, src rebuildSource) (steps []state.PlanStep) {
+	if src.mode == "local" {
+		steps = append(steps, state.PlanStep{Target: h, Action: "Copy this checkout into the container",
+			Detail: "The files as they are on this machine now, because " + src.why + "."})
+	}
+	return append(steps, state.PlanStep{Target: h, Action: "nixos-rebuild switch", Detail: "Builds and switches to nixosConfigurations." + h + " from " + src.flakeBase + ". This can take a while."})
+}
+
+func deploySteps(r *Repo, h, node string, c ContainerConf, src rebuildSource) []state.PlanStep {
+	create := state.PlanStep{Target: h, Action: fmt.Sprintf("Create the container: %s cores, %s MiB, %s GiB on %s", c["CORES"], c["MEMORY"], c["DISK"], c["STORAGE"]),
+		Detail: fmt.Sprintf("On %s, from %s, unprivileged, and started right away.", node, c["TEMPLATE"])}
+	for _, u := range nasUses(h, c) {
+		ro := ""
+		if u.ReadOnly {
+			ro = ", read-only"
+		}
+		create.Detail += fmt.Sprintf(" The NAS folder %s appears at %s%s.", u.NodePath, u.Path, ro)
+	}
+	steps := []state.PlanStep{create}
+	if ts, _ := r.HostTemplates(h); len(ts) > 0 {
+		var files []string
+		for _, t := range ts {
+			files = append(files, t.Service+".env")
+		}
+		steps = append(steps, state.PlanStep{Target: h, Action: "Push secrets", Detail: "Copies " + strings.Join(files, ", ") + " to " + secretsDirInCT + ", readable by root only."})
+	}
+	steps = append(steps, rebuildSteps(h, src)...)
+	steps = append(steps,
+		state.PlanStep{Target: h, Action: "Install the admin SSH key", Detail: "Checks that the key landed. Without it every SSH login would be refused, so the deploy stops if it didn't."},
+	)
+	if c["TAILNET"] == "yes" {
+		steps = append(steps, state.PlanStep{Target: h, Action: "Join the tailnet", Detail: "With its key. If this fails, the deploy still counts and you can join later."})
+	}
+	return steps
+}
+
+func (b *backend) runDeploy(ctx context.Context, cl *Cluster, src rebuildSource, node string, ordered []string, confs map[string]ContainerConf, needToken bool, uploads []string) error {
+	logf("rebuild source: %s (%s)", src.mode, src.flakeBase)
+	rs, err := newRenderSet()
+	if err != nil {
+		return err
+	}
+	defer rs.Close()
+	if needToken {
+		stepf("Reading the secrets from Proton Pass")
+		if err := b.renderHosts(rs, ordered); err != nil {
+			return err
 		}
 	} else {
 		logf("the selected hosts have no secret templates, so no Proton Pass login is needed")
-		p = &PassSession{rendered: map[string][]string{}}
 	}
-
-	for _, h := range ordered {
-		if err := a.deployOne(cl, p, src, node, h, confs[h]); err != nil {
+	// The tailnet keys come before the hosts, so that nothing is asked after
+	// a long build. Only headscale itself has to exist first (it is first).
+	passes := map[string]tailnetPass{}
+	defer func() {
+		for _, tp := range passes {
+			wipe(tp.key)
+		}
+	}()
+	getPasses := func(hosts []string) error {
+		for _, h := range tailnetHosts(hosts, confs) {
+			if _, ok := passes[h]; ok {
+				continue
+			}
+			stepf("Getting a tailnet key for %s", h)
+			tp := getTailnetPass(cl, h, deployKeyTTL, b.savedHeadscaleURL)
+			if errors.Is(tp.err, errCancelled) {
+				return tp.err
+			}
+			if tp.err != nil {
+				warnf("%s will not join the tailnet in this deploy: %v", h, tp.err)
+			}
+			passes[h] = tp
+		}
+		return nil
+	}
+	if ordered[0] != headscaleHost {
+		if err := getPasses(ordered); err != nil {
 			return err
+		}
+	}
+	join := func(h, vmid string) error {
+		if confs[h]["TAILNET"] != "yes" {
+			logf("%s stays off the tailnet, as set", h)
+			return nil
+		}
+		if err := getPasses([]string{h}); err != nil { // headscale itself
+			return err
+		}
+		return joinTailnet(cl, vmid, tailnetName(h, confs[h]), false, passes[h])
+	}
+	for _, volid := range uploads {
+		if err := uploadBaseImage(b.repo, cl, node, volid); err != nil {
+			return err
+		}
+	}
+	for i, h := range ordered {
+		if err := deployOne(b.repo, cl, rs, src, node, h, confs[h], join); err != nil {
+			return err
+		}
+		if i == 0 {
+			if err := getPasses(ordered[1:]); err != nil {
+				return err
+			}
 		}
 	}
 	logf("all done: %s", strings.Join(ordered, " "))
 	return nil
 }
 
-func (a *App) deployOne(cl *Cluster, p *PassSession, src rebuildSource, node, host string, c ContainerConf) error {
-	// Check again right before creating: the menu's check may be minutes old.
+// savedHeadscaleURL: the Headscale URL as Proton Pass has it, "" if it can't
+// be read.
+func (b *backend) savedHeadscaleURL() string {
+	ts, err := b.repo.HostTemplates(headscaleHost)
+	if err != nil {
+		return ""
+	}
+	b.passMu.Lock()
+	defer b.passMu.Unlock()
+	p, err := b.session(state.Viewer)
+	if err != nil {
+		return ""
+	}
+	for _, t := range ts {
+		for _, f := range t.Fields {
+			if f.Name == headscaleURLVar {
+				return p.readField(t.Vault, t.Item, f.Name)
+			}
+		}
+	}
+	return ""
+}
+
+// renderHosts renders every host's secrets with the current session.
+func (b *backend) renderHosts(rs *renderSet, hosts []string) error {
+	b.passMu.Lock()
+	defer b.passMu.Unlock()
+	p, err := b.session(state.Viewer)
+	if err != nil {
+		return err
+	}
+	for _, h := range hosts {
+		if err := b.sessionEnded(p, p.renderHost(b.repo, rs, h)); err != nil {
+			return err
+		}
+		if err := requireAdminRendered(rs, h); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func deployOne(r *Repo, cl *Cluster, rs *renderSet, src rebuildSource, node, host string, c ContainerConf, join func(host, vmid string) error) error {
+	stepf("Deploying %s", host)
+	// Check again right before creating: the plan may be minutes old.
 	if err := cl.refresh(); err != nil {
 		return err
 	}
@@ -473,59 +710,111 @@ func (a *App) deployOne(cl *Cluster, p *PassSession, src rebuildSource, node, ho
 	}
 	logf("%s: creating container %s on %s", host, vmid, node)
 	if err := cl.run(node, shjoin(append([]string{"pct"}, pctCreateArgs(vmid, host, c)...)...), cmdOpts{}); err != nil {
+		if errors.Is(err, errCancelled) {
+			return err
+		}
 		return fmt.Errorf("%s: pct create failed", host)
 	}
 	logf("%s: starting %s", host, vmid)
 	if err := cl.run(node, shjoin("pct", "start", vmid), cmdOpts{}); err != nil {
+		if errors.Is(err, errCancelled) {
+			return err
+		}
 		return fmt.Errorf("%s: pct start %s failed", host, vmid)
 	}
 	if err := cl.refresh(); err != nil {
 		return err
 	}
-	if err := a.waitRunning(cl, node, vmid); err != nil {
+	if err := waitRunning(cl, node, vmid); err != nil {
 		return err
 	}
-	if err := a.waitDNS(cl, vmid); err != nil {
+	if err := waitDNS(cl, vmid); err != nil {
 		return err
 	}
 
 	// Secrets in place before any service starts for real.
-	if err := a.pushSecrets(cl, p, host, vmid); err != nil {
+	if err := pushSecrets(cl, rs, host, vmid); err != nil {
 		return err
 	}
 
 	enter := cl.sshHint(node, true) + " pct enter " + vmid
-	if src.mode == "local" {
-		if err := a.pushCheckout(cl, vmid); err != nil {
+	if err := rebuildCT(r, cl, src, host, vmid); err != nil {
+		if errors.Is(err, errCancelled) {
 			return err
 		}
-	}
-	ref := src.flakeBase + "#" + host
-	logf("%s: nixos-rebuild switch --flake %s (this can take a while)", host, ref)
-	if err := cl.ctExec(vmid, "nixos-rebuild switch --flake "+shq(ref), cmdOpts{stdout: os.Stderr}); err != nil {
-		return fmt.Errorf("%s: rebuild failed. Container %s is left running so you can inspect it:\n"+
-			"    %s                    # look around (journalctl -xe)\n"+
-			"    %s pct destroy %s --purge   # then deploy it again", host, vmid, enter, cl.sshHint(node, false), vmid)
+		return fmt.Errorf("%s: the rebuild failed. Container %s is left running so you can look around in it: run %s and then journalctl -xe. "+
+			"To deploy it again after fixing the cause, remove the container first with %s pct destroy %s --purge", host, vmid, enter, cl.sshHint(node, false), vmid)
 	}
 
 	// The admin SSH key replaces NixOS's lockout check: a missing key is fatal.
 	logf("%s: installing the admin SSH key", host)
 	if err := installAdminSSH(cl, vmid); err != nil {
-		return fmt.Errorf("%s: the admin SSH key is NOT installed, so every SSH login would be refused.\n"+
-			"    Container %s is left running (pct enter still works):\n"+
-			"    %s; journalctl -u %s   # why (empty value, or not a public key?)\n"+
-			"    nixlxc secrets fix common      # correct ADMIN_SSH_KEY in Proton Pass\n"+
-			"    nixlxc rotate %s && nixlxc join %s", host, vmid, enter, adminSSHSvc, host, host)
+		return fmt.Errorf("%s: the admin SSH key is NOT installed, so every SSH login to it would be refused. "+
+			"Container %s is left running, and pct enter still works: run %s, and journalctl -u %s says why (an empty value, or not a public key). "+
+			"Correct ADMIN_SSH_KEY in Proton Pass (the Secrets tab of the dashboard, or nixlxc secrets fix common). "+
+			"Then send the secrets again and join the tailnet (s and j on the Hosts tab, or nixlxc rotate %s and nixlxc join %s)", host, vmid, enter, adminSSHSvc, host, host)
 	}
 
-	// Join the tailnet with a freshly minted single-use key. After the rebuild
+	// Join the tailnet. After the rebuild
 	// on purpose: a failed join must never fail the deploy.
-	if err := joinTailnet(cl, vmid, false); err != nil {
-		warnf("%s is deployed but NOT on the tailnet yet (%v). When Headscale is reachable, run:", host, err)
-		logf("    nixlxc join %s", host)
+	if err := join(host, vmid); err != nil {
+		if errors.Is(err, errCancelled) {
+			return err
+		}
+		warnf("%s is deployed, but not on the tailnet: %v. To try again, press j on the Hosts tab, or run: nixlxc join %s", host, err, host)
 	}
 	logf("%s: done, container %s on %s", host, vmid, node)
 	return nil
+}
+
+// --- line mode ------------------------------------------------------------------
+
+// cmdDeploy: nixlxc deploy [--node N] host...; without a host, the dashboard.
+func (a *App) cmdDeploy(args []string) error {
+	node := ""
+	var named []string
+	for i := 0; i < len(args); i++ {
+		switch {
+		case args[i] == "--node" && i+1 < len(args):
+			node = args[i+1]
+			i++
+		case strings.HasPrefix(args[i], "--node="):
+			node = strings.TrimPrefix(args[i], "--node=")
+		case strings.HasPrefix(args[i], "-"):
+			return usageErr("deploy [--node <node>] <host>...")
+		default:
+			named = append(named, args[i])
+		}
+	}
+	if node != "" && !validNode(node) {
+		return fmt.Errorf("invalid node name: %q", printable(node))
+	}
+	for _, h := range named {
+		if err := a.repo.ValidateHost(h); err != nil {
+			return err
+		}
+	}
+	if len(named) == 0 {
+		if !dashboardPossible() {
+			return usageErr("deploy [--node <node>] <host>...")
+		}
+		return a.dashboard(tui.TabHosts)
+	}
+	if _, err := a.config(); err != nil {
+		return err
+	}
+	p, err := a.b.PlanDeploy(context.Background(), named, node)
+	if err != nil {
+		return err
+	}
+	if p.Run == nil && len(p.Blockers) == 0 {
+		for _, w := range p.Warnings {
+			logf("%s", w)
+		}
+		logf("nothing to deploy")
+		return nil
+	}
+	return a.runPlan(p, true)
 }
 
 func contains(list []string, s string) bool {

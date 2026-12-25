@@ -9,6 +9,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -25,18 +26,22 @@ import (
 const (
 	e2eViewer   = "pst_FAKEVIEWERTOKEN0123456789"
 	e2eEditor   = "pst_FAKEEDITORTOKEN0123456789"
+	e2eExtra    = "FAKE-extra-password-0123"
 	e2ePreauth  = "hskey-auth-FAKEPREAUTHKEY0123456789"
 	e2eAdminKey = "ssh-ed25519 AAAAC3FAKEADMINKEY0123456789 e2e"
 	e2eNDKey    = "FAKE-ND-KEY-0123456789"
 	e2eNewtID   = "FAKE-NEWT-ID-0123456789"
 	e2eNewtSec  = "FAKE-NEWT-SECRET-0123456789"
 	e2eDNSBase  = "FAKE-DNS-BASE.example.invalid"
+	// The Proxmox API token (testBackendAPI).
+	e2eAPITokenID = "nixlxc@pve!dashboard"
+	e2eAPISecret  = "fa4e0000-1111-4222-8333-0123456789ab"
 )
 
 // secretsForLeakCheck: values that must never appear in any argv. The
 // Headscale URL is not here: it is passed to `tailscale up --login-server=`
 // by design (not secret, only kept out of the repo).
-var secretsForLeakCheck = []string{e2eViewer, e2eEditor, e2ePreauth, "AAAAC3FAKEADMINKEY", e2eNDKey, e2eNewtID, e2eNewtSec, "FAKE-DNS-BASE"}
+var secretsForLeakCheck = []string{e2eViewer, e2eEditor, e2eExtra, e2ePreauth, "AAAAC3FAKEADMINKEY", e2eNDKey, e2eNewtID, e2eNewtSec, "FAKE-DNS-BASE", e2eAPISecret}
 
 // --- pty --------------------------------------------------------------------
 
@@ -76,14 +81,38 @@ type session struct {
 	pos    int
 	done   chan struct{}
 	code   int
+	// scr replays the output, for the dashboard (nil in line mode).
+	scr *vscreen
 }
 
 func (e *env) start(extraEnv []string, args ...string) *session {
+	e.t.Helper()
+	return e.launch(nil, extraEnv, args...)
+}
+
+// Size of the pty the dashboard runs on.
+const uiW, uiH = 100, 30
+
+// startUI runs nixlxc on a 100x30 pty whose output is replayed on a screen
+// model, for the dashboard.
+func (e *env) startUI(extraEnv []string, args ...string) *session {
+	e.t.Helper()
+	env := append([]string{"TERM=xterm-256color"}, extraEnv...)
+	return e.launch(newVScreen(uiW, uiH), env, args...)
+}
+
+func (e *env) launch(scr *vscreen, extraEnv []string, args ...string) *session {
 	t := e.t
 	t.Helper()
 	m, s, err := openPTY()
 	if err != nil {
 		t.Fatalf("pty: %v", err)
+	}
+	if scr != nil {
+		ws := [4]uint16{uiH, uiW, 0, 0}
+		if err := ioctl(s.Fd(), syscall.TIOCSWINSZ, uintptr(unsafe.Pointer(&ws))); err != nil {
+			t.Fatalf("pty size: %v", err)
+		}
 	}
 	cmd := exec.Command(e.bin, args...)
 	cmd.Dir = e.repo
@@ -94,13 +123,16 @@ func (e *env) start(extraEnv []string, args ...string) *session {
 		t.Fatal(err)
 	}
 	s.Close()
-	ss := &session{t: t, cmd: cmd, master: m, done: make(chan struct{})}
+	ss := &session{t: t, cmd: cmd, master: m, done: make(chan struct{}), scr: scr}
 	go func() {
 		b := make([]byte, 4096)
 		for {
 			n, err := m.Read(b)
 			ss.mu.Lock()
 			ss.buf.Write(b[:n])
+			if ss.scr != nil {
+				ss.scr.write(b[:n])
+			}
 			ss.mu.Unlock()
 			if err != nil {
 				break
@@ -231,7 +263,7 @@ func setupEnv(t *testing.T) *env {
 	run(t, ".", "go", "build", "-o", e.bin, ".")
 	binDir := filepath.Join(work, "bin")
 	run(t, ".", "go", "build", "-o", filepath.Join(binDir, "stub"), "./testdata/stub")
-	for _, n := range []string{"ssh", "pct", "pvesh", "pvesm", "pass-cli", "hostname", "mountpoint", "systemd-escape", "systemctl", "mount.nfs", "git"} {
+	for _, n := range []string{"ssh", "pct", "pvesh", "pvesm", "vzdump", "nix", "pass-cli", "hostname", "mountpoint", "systemd-escape", "systemctl", "mount.nfs", "git", "findmnt", "touch", "showmount"} {
 		if err := os.Symlink("stub", filepath.Join(binDir, n)); err != nil {
 			t.Fatal(err)
 		}
@@ -256,6 +288,9 @@ func setupEnv(t *testing.T) *env {
 	for _, p := range []string{"flake.nix", "hosts", "secrets"} {
 		run(t, ".", "cp", "-r", filepath.Join("..", p), e.repo)
 	}
+	// The fixture NAS has two datasets; headscale's nightly copy is a third.
+	hc := filepath.Join(e.repo, "hosts", "headscale", "container.conf")
+	writeFile(t, hc, strings.Replace(readFile(t, hc), "\nMP0=", "\n#MP0=", 1))
 	run(t, work, realGit, "init", "-q", "--bare", "origin.git")
 	run(t, e.repo, realGit, "init", "-q", "-b", "main")
 	run(t, e.repo, realGit, "add", "-A")
@@ -273,13 +308,22 @@ func setupEnv(t *testing.T) *env {
 	writeJSONFile(t, filepath.Join(e.stub, "cts", "100.json"), map[string]any{"vmid": 100, "name": "headscale", "node": "pve2", "status": "running"})
 	writeFile(t, filepath.Join(e.stub, "ctfs", "100", "var/lib/secrets/headscale.env"), "HEADSCALE_SERVER_URL=https://hs.example.invalid\nHEADSCALE_DNS_BASE_DOMAIN="+e2eDNSBase+"\n")
 	writeFile(t, filepath.Join(e.stub, "ts", "100"), "Running")
-	// NAS mounted with marker on pve1 (immich, navidrome).
-	for _, app := range []string{"immich", "navidrome"} {
-		writeFile(t, filepath.Join(e.stub, "nodes", "pve1", "nas", app, ".mounted"), "")
-		writeFile(t, filepath.Join(e.stub, "nodes", "pve1", "nas", app, ".nas"), "")
+	// The NAS exports both datasets, each with its marker; pve1 has them
+	// mounted (a symlink into the NAS, see the stub), pve2 has nothing.
+	for app, export := range map[string]string{"immich": "/mnt/tank/data/immich", "navidrome": "/mnt/tank/media/music"} {
+		nas := filepath.Join(e.stub, "nasfs", export)
+		writeFile(t, filepath.Join(nas, ".mounted"), "192.0.2.5:"+export+" nfs4")
+		writeFile(t, filepath.Join(nas, ".nas"), "")
+		os.MkdirAll(filepath.Join(e.stub, "nodes", "pve1", "nas"), 0o700)
+		if err := os.Symlink(nas, filepath.Join(e.stub, "nodes", "pve1", "nas", app)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	writeFile(t, filepath.Join(e.stub, "nodes", "pve1", "tun", "tun"), "")
 	writeFile(t, filepath.Join(e.stub, "nodes", "pve2", "tun", "tun"), "")
+	for _, n := range []string{"pve1", "pve2"} {
+		writeFile(t, filepath.Join(e.stub, "nodes", n, "vz", baseImageFile), "image")
+	}
 	// Vault: NEWT_SECRET is missing on purpose.
 	item := func(id, title string, fields ...string) {
 		var fs []map[string]string
@@ -304,8 +348,10 @@ func setupEnv(t *testing.T) *env {
 		"STUB_ENTRY_ALIAS=pve-entry",
 		"STUB_ENTRY_NODE=pve1",
 		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_AUTHOR_NAME=e2e", "GIT_AUTHOR_EMAIL=e2e@users.noreply.github.com",
+		"GIT_COMMITTER_NAME=e2e", "GIT_COMMITTER_EMAIL=e2e@users.noreply.github.com",
 	}
-	writeJSONFile(t, filepath.Join(e.stub, "stubcfg.json"), map[string]string{"viewer": e2eViewer, "editor": e2eEditor, "preauth": e2ePreauth})
+	writeJSONFile(t, filepath.Join(e.stub, "stubcfg.json"), map[string]string{"viewer": e2eViewer, "editor": e2eEditor, "preauth": e2ePreauth, "extra": e2eExtra})
 	return e
 }
 
@@ -443,7 +489,7 @@ func TestE2E(t *testing.T) {
 		args := readFile(t, filepath.Join(e.stub, "created", "101.json"))
 		mustContain(t, args, `"--ostype","unmanaged","--unprivileged","1","--features","nesting=1"`,
 			`"--net0","name=eth0,bridge=vmbr0,ip=dhcp"`, `"--cmode","console","--dev0","/dev/net/tun"`,
-			`"--mp0","/mnt/nas/navidrome,mp=/srv/music,ro=1,shared=1"`, `"--rootfs","local-lvm:16"`)
+			`"--mp0","/mnt/nas/navidrome,mp=/srv/music,ro=1,shared=1"`, `"--rootfs","local-lvm:8"`)
 		rev := strings.TrimSpace(run(t, e.repo, "git", "rev-parse", "HEAD"))
 		if got := readFile(t, filepath.Join(e.stub, "ctfs", "101", "rebuilt-from")); got != "github:KleinDev0/NixOS/"+rev+"#music" {
 			t.Errorf("rebuilt from %q", got)
@@ -482,6 +528,154 @@ func TestE2E(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(e.stub, "ts", "102")); err == nil {
 			t.Error("joined the tailnet despite the failed admin key gate")
 		}
+		e.afterRun(s)
+	})
+
+	t.Run("deploy uncommitted changes: built from the files on disk", func(t *testing.T) {
+		e.t = t
+		ct101 := filepath.Join(e.stub, "cts", "101.json")
+		saved := readFile(t, ct101)
+		os.Remove(ct101)
+		f := filepath.Join(e.repo, "hosts", "music", "default.nix")
+		orig := readFile(t, f)
+		writeFile(t, f, orig+"# not committed\n")
+		status := run(t, e.repo, "git", "status", "--porcelain")
+		run(t, e.repo, "git", "remote", "set-head", "origin", "main")
+		s := e.start([]string{"STUB_PUBLIC=1"}, "deploy", "music")
+		s.expect("Deploy music on pve1? [y/N]")
+		s.send("y")
+		s.expect("(hidden):")
+		s.sendHidden(e2eViewer)
+		if c := s.wait(); c != 0 {
+			t.Fatalf("exit %d\n%s", c, s.output())
+		}
+		out := strings.Join(strings.Fields(s.output()), " ")
+		mustContain(t, out, "because it has changes that are not committed", "not the same on GitHub: hosts/music/default.nix. The deploy uses yours", "rebuild source: local")
+		if got := readFile(t, filepath.Join(e.stub, "ctfs", "103", "rebuilt-from")); got != "path:/root/nixos-configs#music" {
+			t.Errorf("rebuilt from %q", got)
+		}
+		mustContain(t, readFile(t, filepath.Join(e.stub, "ctfs", "103", "root/nixos-configs/hosts/music/default.nix")), "# not committed")
+		os.Remove(filepath.Join(e.stub, "cts", "103.json"))
+		// The checkout is as it was: nothing committed, stashed or staged.
+		if got := run(t, e.repo, "git", "status", "--porcelain"); got != status {
+			t.Errorf("git status changed from %q to %q", status, got)
+		}
+		if got := run(t, e.repo, "git", "stash", "list"); got != "" {
+			t.Errorf("stash: %q", got)
+		}
+		writeFile(t, f, orig)
+		writeFile(t, ct101, saved)
+		e.afterRun(s)
+	})
+
+	t.Run("deploy without the base image on the node: built and uploaded", func(t *testing.T) {
+		e.t = t
+		ct101 := filepath.Join(e.stub, "cts", "101.json")
+		saved := readFile(t, ct101)
+		os.Remove(ct101)
+		defer writeFile(t, ct101, saved)
+		defer os.Remove(filepath.Join(e.stub, "cts", "103.json"))
+		img := filepath.Join(e.stub, "nodes", "pve1", "vz", baseImageFile)
+		os.Remove(img)
+		s := e.start([]string{"STUB_PUBLIC=1"}, "deploy", "music")
+		s.expect("Build the base image and upload it")
+		s.expect("Deploy music on pve1? [y/N]")
+		s.send("y")
+		s.expect("(hidden):")
+		s.sendHidden(e2eViewer)
+		if c := s.wait(); c != 0 {
+			t.Fatalf("exit %d\n%s", c, s.output())
+		}
+		mustContain(t, s.output(), "Uploading the base image to pve1", "75% sent", "the base image is on pve1 now", "music: done, container 103 on pve1")
+		if got, want := readFile(t, img), readFile(t, filepath.Join(e.stub, "nixout", "tarball", "nixos-image-stub.tar.xz")); got != want {
+			t.Errorf("uploaded %d bytes, want %d", len(got), len(want))
+		}
+		if left, _ := filepath.Glob(img + ".*"); len(left) > 0 {
+			t.Errorf("temporary files left: %v", left)
+		}
+		e.afterRun(s)
+	})
+
+	t.Run("deploy names a missing storage and bridge before anything is created", func(t *testing.T) {
+		e.t = t
+		ct101 := filepath.Join(e.stub, "cts", "101.json")
+		saved := readFile(t, ct101)
+		os.Remove(ct101)
+		defer writeFile(t, ct101, saved)
+		f := filepath.Join(e.repo, "hosts", "music", "container.conf")
+		orig := readFile(t, f)
+		writeFile(t, f, orig+"BRIDGE=vmbr7\n")
+		defer writeFile(t, f, orig)
+		s := e.start([]string{"STUB_PUBLIC=1", "STUB_STORE=tank"}, "deploy", "music")
+		if c := s.wait(); c != 1 {
+			t.Fatalf("exit %d\n%s", c, s.output())
+		}
+		mustContain(t, strings.Join(strings.Fields(s.output()), " "), "no active storage called local-lvm", "to one it has: tank.", "no network bridge called vmbr7")
+		e.afterRun(s)
+	})
+
+	t.Run("deploy when the URL leads to another Headscale: a key is asked for first", func(t *testing.T) {
+		e.t = t
+		ct101 := filepath.Join(e.stub, "cts", "101.json")
+		saved := readFile(t, ct101)
+		os.Remove(ct101)
+		defer writeFile(t, ct101, saved)
+		defer os.Remove(filepath.Join(e.stub, "cts", "103.json"))
+		os.Remove(filepath.Join(e.stub, "ts", "103"))
+		mints := readFile(t, filepath.Join(e.stub, "mints.log"))
+		s := e.start([]string{"STUB_PUBLIC=1", "STUB_OTHER_HEADSCALE=1"}, "deploy", "music")
+		s.expect("Get a single-use key for music")
+		s.expect("[y/N]")
+		s.send("y")
+		s.expect("(hidden):")
+		s.sendHidden(e2eViewer)
+		s.expect("leads to a different Headscale server than container 100 on pve2")
+		s.expect("Tailnet key for music (hidden):")
+		if _, err := os.Stat(filepath.Join(e.stub, "cts", "103.json")); err == nil {
+			t.Error("the container was created before the key was asked for")
+		}
+		s.sendHidden(e2ePreauth)
+		if c := s.wait(); c != 0 {
+			t.Fatalf("exit %d\n%s", c, s.output())
+		}
+		mustContain(t, s.output(), "joined the tailnet as music")
+		if got := readFile(t, filepath.Join(e.stub, "mints.log")); got != mints {
+			t.Error("minted a key the other server would refuse")
+		}
+		e.afterRun(s)
+	})
+
+	t.Run("a host with TAILNET=no is deployed without joining", func(t *testing.T) {
+		e.t = t
+		ct101 := filepath.Join(e.stub, "cts", "101.json")
+		saved := readFile(t, ct101)
+		os.Remove(ct101)
+		defer writeFile(t, ct101, saved)
+		defer os.Remove(filepath.Join(e.stub, "cts", "103.json"))
+		os.Remove(filepath.Join(e.stub, "ts", "103"))
+		f := filepath.Join(e.repo, "hosts", "music", "container.conf")
+		orig := readFile(t, f)
+		writeFile(t, f, orig+"TAILNET=no\n")
+		defer writeFile(t, f, orig)
+		s := e.start([]string{"STUB_PUBLIC=1"}, "deploy", "music")
+		s.expect("nothing will be able to use it")
+		s.expect("[y/N]")
+		s.send("y")
+		s.expect("(hidden):")
+		s.sendHidden(e2eViewer)
+		if c := s.wait(); c != 0 {
+			t.Fatalf("exit %d\n%s", c, s.output())
+		}
+		mustContain(t, s.output(), "music stays off the tailnet, as set")
+		if _, err := os.Stat(filepath.Join(e.stub, "ts", "103")); err == nil {
+			t.Error("it joined")
+		}
+		e.afterRun(s)
+		s = e.start(nil, "join", "headscale")
+		if c := s.wait(); c != 1 {
+			t.Fatalf("exit %d\n%s", c, s.output())
+		}
+		mustContain(t, strings.Join(strings.Fields(s.output()), " "), "headscale is set to stay off the tailnet")
 		e.afterRun(s)
 	})
 
@@ -585,6 +779,85 @@ func TestE2E(t *testing.T) {
 		e.afterRun(s)
 	})
 
+	t.Run("update music: adds the mount it lacks, restarts, rebuilds", func(t *testing.T) {
+		e.t = t
+		created := filepath.Join(e.stub, "created", "101.json")
+		orig := readFile(t, created)
+		writeFile(t, created, strings.Replace(orig, "\"--mp0\"", "\"--was-mp0\"", 1))
+		os.Remove(filepath.Join(e.stub, "ctfs", "101", "rebuilt-from"))
+		s := e.start([]string{"STUB_PUBLIC=1"}, "update", "music")
+		s.expect("Back up the container")
+		s.expect("Add the mount /mnt/nas/navidrome")
+		s.expect("Restart the container")
+		s.expect("Update music? [y/N]")
+		s.send("y")
+		if c := s.wait(); c != 0 {
+			t.Fatalf("exit %d\n%s", c, s.output())
+		}
+		mustContain(t, s.output(), "music is up to date")
+		mustContain(t, readFile(t, created), `"--mp0","/mnt/nas/navidrome,mp=/srv/music,ro=1,shared=1"`)
+		mustContain(t, readFile(t, filepath.Join(e.stub, "reboots.log")), "101")
+		mustContain(t, readFile(t, filepath.Join(e.stub, "vzdump.log")), `["101","--storage","local","--mode","snapshot"`)
+		if got := strings.TrimSpace(readFile(t, filepath.Join(e.stub, "freed.log"))); got != `"local:backup/1"` {
+			t.Errorf("removed backups: %s", got)
+		}
+		mustContain(t, readFile(t, filepath.Join(e.stub, "ctfs", "101", "rebuilt-from")), "#music")
+		e.afterRun(s)
+		// Again: no mount to add, so no restart.
+		s = e.start([]string{"STUB_PUBLIC=1"}, "update", "music")
+		s.expect("[y/N]")
+		s.send("n")
+		s.wait()
+		if strings.Contains(s.output(), "Restart the container") {
+			t.Error("planned a restart with nothing to add")
+		}
+		e.afterRun(s)
+	})
+
+	t.Run("update stops when the backup fails", func(t *testing.T) {
+		e.t = t
+		before := readFile(t, filepath.Join(e.stub, "ctexec.log"))
+		s := e.start([]string{"STUB_PUBLIC=1", "STUB_BACKUP_FAIL=1"}, "update", "music")
+		s.expect("[y/N]")
+		s.send("y")
+		if c := s.wait(); c != 1 {
+			t.Fatalf("exit %d\n%s", c, s.output())
+		}
+		mustContain(t, s.output(), "the backup failed", "nothing was changed")
+		if strings.Contains(strings.TrimPrefix(readFile(t, filepath.Join(e.stub, "ctexec.log")), before), "nixos-rebuild") {
+			t.Error("rebuilt without a backup")
+		}
+		e.afterRun(s)
+	})
+
+	t.Run("dashboard: ports, and a setting saved, committed and pushed", func(t *testing.T) {
+		e.t = t
+		writeFile(t, filepath.Join(e.repo, "other.txt"), "staged by the user\n")
+		run(t, e.repo, "git", "add", "other.txt")
+		s := e.startUI([]string{"STUB_ALLOW_BATCH_MASTER=1"})
+		s.waitScreen("1 Hosts", "read over SSH", "update waiting")
+		s.keys("down", "down", "e")
+		s.waitScreen("Settings of music", "Listening now: 4533 Navidrome Media Server")
+		s.keys("ctrl+u", "tunes", "tab", "4533", "tab", " ", "enter")
+		s.waitScreen("Update music now?", "Saved, committed and pushed.")
+		s.keys("n")
+		s.waitGone("Update music now?")
+		s.quitUI()
+		e.afterRun(s)
+		conf := readFile(t, filepath.Join(e.repo, "hosts", "music", "container.conf"))
+		mustContain(t, conf, "\nTAILNET_NAME=tunes\n", "\nWEB_PORT=4533\n")
+		if got := strings.TrimSpace(run(t, e.repo, "git", "show", "--name-only", "--format=%s", "HEAD")); got != "music: tailnet name tunes, port 80 leads to 4533\n\nhosts/music/container.conf" {
+			t.Errorf("commit: %q", got)
+		}
+		if got := run(t, e.repo, "git", "status", "--porcelain"); got != "A  other.txt\n" {
+			t.Errorf("status: %q", got)
+		}
+		if a, b := run(t, e.repo, "git", "rev-parse", "HEAD"), run(t, e.repo, "git", "ls-remote", "origin", "main"); !strings.HasPrefix(b, strings.TrimSpace(a)) {
+			t.Errorf("not pushed: %s vs %s", a, b)
+		}
+		run(t, e.repo, "git", "rm", "-q", "-f", "other.txt")
+	})
+
 	t.Run("join --force music (mint)", func(t *testing.T) {
 		e.t = t
 		before := len(strings.Split(strings.TrimSpace(readFile(t, filepath.Join(e.stub, "mints.log"))), "\n"))
@@ -601,6 +874,17 @@ func TestE2E(t *testing.T) {
 		e.afterRun(s)
 	})
 
+	t.Run("status shows attached NAS mounts", func(t *testing.T) {
+		e.t = t
+		s := e.start(nil, "status")
+		if c := s.wait(); c != 0 {
+			t.Fatalf("exit %d\n%s", c, s.output())
+		}
+		mustContain(t, lineWith(s.output(), "    music "), "101", "pve1", "running", "navidrome attached")
+		mustContain(t, lineWith(s.output(), "    immich "), "immich attached")
+		e.afterRun(s)
+	})
+
 	t.Run("nas --check", func(t *testing.T) {
 		e.t = t
 		s := e.start(nil, "nas", "--check")
@@ -608,21 +892,40 @@ func TestE2E(t *testing.T) {
 			t.Fatalf("exit %d\n%s", c, s.output())
 		}
 		out := s.output()
-		mustContain(t, out, "NAS datasets (NFS options nfsvers=4,hard,noatime):",
-			"immich       192.0.2.5:/mnt/tank/data/immich  (default)",
-			"navidrome    192.0.2.5:/mnt/tank/media/music  (custom)",
+		mustContain(t, out, "NAS 192.0.2.5, NFS options nfsvers=4,hard,noatime",
 			"NAS_PATH_OLDAPP in your settings is for an app no host uses",
-			"pve1:", "immich         mounted, marker OK", "pve2:", "NOT MOUNTED", "pve3 is offline")
-		if strings.Contains(out, "/<app>") {
-			t.Error("header still shows a single <base>/<app> source")
+			"pve3 is offline, so it wasn't checked.",
+			"There is no mount unit for /mnt/nas/immich on pve2 yet.")
+		row := func(sub string) string { return strings.Join(strings.Fields(lineWith(out, sub)), " ") }
+		for sub, want := range map[string]string{
+			"    immich       /mnt":  "immich /mnt/tank/data/immich default exported",
+			"    navidrome    /mnt":  "navidrome /mnt/tank/media/music custom exported",
+			"    immich       pve1 ": "immich pve1 missing yes yes",
+			"    immich       pve2 ": "immich pve2 missing no -",
+		} {
+			if got := row(sub); got != want {
+				t.Errorf("row %q, want %q\n%s", got, want, out)
+			}
 		}
 		e.afterRun(s)
 	})
 
-	t.Run("nas install writes per-app What=", func(t *testing.T) {
+	t.Run("nas --check when the NAS doesn't answer showmount", func(t *testing.T) {
+		e.t = t
+		s := e.start([]string{"STUB_SHOWMOUNT_FAIL=1"}, "nas", "--check")
+		if c := s.wait(); c != 0 {
+			t.Fatalf("exit %d\n%s", c, s.output())
+		}
+		mustContain(t, s.output(), "didn't answer the export list query")
+		mustContain(t, strings.Join(strings.Fields(lineWith(s.output(), "    navidrome    /mnt")), " "), "custom unknown")
+		mustContain(t, strings.Join(strings.Fields(lineWith(s.output(), "    immich       /mnt")), " "), "default unknown")
+		e.afterRun(s)
+	})
+
+	t.Run("nas installs units and mounts on every node", func(t *testing.T) {
 		e.t = t
 		s := e.start(nil, "nas")
-		s.expect("Install and mount on pve1, pve2? [y/N]")
+		s.expect("Set up the NAS mounts on pve1, pve2? [y/N]")
 		s.send("y")
 		if c := s.wait(); c != 0 {
 			t.Fatalf("exit %d\n%s", c, s.output())
@@ -646,49 +949,244 @@ func TestE2E(t *testing.T) {
 				t.Errorf("%s: .new unit files left: %v", n, left)
 			}
 		}
+		mustContain(t, s.output(), "immich is mounted on pve2 from 192.0.2.5:/mnt/tank/data/immich.")
+		if strings.Contains(s.output(), "Create the .nas marker") {
+			t.Error("planned a marker that exists")
+		}
+		e.afterRun(s)
+
+		// Everything is in place now: nothing to do, and nothing asked.
+		s = e.start(nil, "nas")
+		if c := s.wait(); c != 0 {
+			t.Fatalf("second run: exit %d\n%s", c, s.output())
+		}
+		mustContain(t, s.output(), "Everything is already in place")
 		e.afterRun(s)
 	})
 
-	t.Run("settings: custom NAS path, then reset", func(t *testing.T) {
+	t.Run("nas creates a missing marker through the NFS mount", func(t *testing.T) {
 		e.t = t
-		s := e.start(nil, "setup")
-		s.expect("Proxmox entry node")
-		s.send("") // keep
-		s.expect("NAS address")
-		s.send("")
-		s.expect("NAS export base path")
-		s.send("")
-		s.expect("NFS mount options")
-		s.send("")
-		s.expect("/mnt/tank/media/music  (custom)")
-		s.expect("App (Enter = done)")
-		s.send("1") // immich: default -> custom
-		s.expect("Export path for immich")
-		s.send("/mnt/tank/photos")
-		s.expect("/mnt/tank/photos  (custom)")
-		s.expect("App (Enter = done)")
-		s.send("2") // navidrome: custom -> reset
-		s.expect("Reset to default")
-		s.send("2")
-		s.expect("/mnt/tank/data/navidrome  (default)")
-		s.expect("App (Enter = done)")
-		s.send("")
-		s.expect("Save these settings? [y/N]")
+		marker := filepath.Join(e.stub, "nasfs", "mnt/tank/data/immich", ".nas")
+		os.Remove(marker)
+		s := e.start(nil, "nas")
+		s.expect("Create the .nas marker")
+		s.expect("? [y/N]")
 		s.send("y")
-		s.expect("Test the SSH connection")
-		s.send("n")
 		if c := s.wait(); c != 0 {
 			t.Fatalf("exit %d\n%s", c, s.output())
 		}
-		cfg := readFile(t, filepath.Join(filepath.Dir(e.repo), "config", "nixlxc", "config"))
-		mustContain(t, cfg, "NAS_PATH_IMMICH=/mnt/tank/photos\n", "NAS_PATH_OLDAPP=/mnt/tank/old\n")
+		if _, err := os.Stat(marker); err != nil {
+			t.Errorf("marker not created on the NAS: %v", err)
+		}
+		mustContain(t, s.output(), "Created the .nas marker at the root of 192.0.2.5:/mnt/tank/data/immich (through pve1).")
+		e.afterRun(s)
+	})
+
+	t.Run("nas marker on a read-only share says what to change in TrueNAS", func(t *testing.T) {
+		e.t = t
+		marker := filepath.Join(e.stub, "nasfs", "mnt/tank/media/music", ".nas")
+		os.Remove(marker)
+		defer writeFile(t, marker, "")
+		s := e.start([]string{"STUB_NAS_RO=/mnt/tank/media/music"}, "nas")
+		s.expect("? [y/N]")
+		s.send("y")
+		if c := s.wait(); c != 1 {
+			t.Fatalf("exit %d\n%s", c, s.output())
+		}
+		mustContain(t, s.output(), "the NFS share for /mnt/tank/media/music is read-only. In TrueNAS, edit that NFS share and turn off Read Only")
+		if _, err := os.Stat(marker); err == nil {
+			t.Error("marker exists although the share is read-only")
+		}
+		for _, n := range []string{"pve1", "pve2"} {
+			if fi, err := os.Lstat(filepath.Join(e.stub, "nodes", n, "nas", "navidrome")); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+				t.Errorf("%s: navidrome is not the NAS mount any more", n)
+			}
+		}
+		e.afterRun(s)
+	})
+
+	t.Run("deploy preflight points at nas for a missing marker", func(t *testing.T) {
+		e.t = t
+		marker := filepath.Join(e.stub, "nasfs", "mnt/tank/media/music", ".nas")
+		os.Remove(marker)
+		defer writeFile(t, marker, "")
+		os.Remove(filepath.Join(e.stub, "cts", "101.json"))
+		defer writeJSONFile(t, filepath.Join(e.stub, "cts", "101.json"), map[string]any{"vmid": 101, "name": "music", "node": "pve1", "status": "running"})
+		s := e.start([]string{"STUB_PUBLIC=1"}, "deploy", "music")
+		if c := s.wait(); c != 1 {
+			t.Fatalf("exit %d\n%s", c, s.output())
+		}
+		mustContain(t, strings.Join(strings.Fields(s.output()), " "), "marker isn't visible. Let nixlxc create it (the NAS tab, or nixlxc nas)")
+		if strings.Contains(s.output(), "touch <dataset>") {
+			t.Error("still tells the user to touch the marker by hand")
+		}
+		e.afterRun(s)
+	})
+
+	t.Run("backend under a full-screen UI", func(t *testing.T) { e.t = t; testBackendInProcess(t, e) })
+	t.Run("backend reads the cluster through the API", func(t *testing.T) { e.t = t; testBackendAPI(t, e) })
+
+	t.Run("dashboard: settings edited and saved", func(t *testing.T) {
+		e.t = t
+		cfgPath := filepath.Join(filepath.Dir(e.repo), "config", "nixlxc", "config")
+		orig := readFile(t, cfgPath)
+		defer os.WriteFile(cfgPath, []byte(orig), 0o600)
+		s := e.startUI([]string{"STUB_ALLOW_BATCH_MASTER=1"}, "setup")
+		s.waitScreen("4 Settings", "Proxmox entry node", "pve-entry", "NAS_PATH_OLDAPP", "API token secret")
+		// Rows: entry node, NAS, base path, NFS options, immich, navidrome,
+		// NAS_PATH_OLDAPP, then the API settings.
+		s.keys("down", "down", "down", "down", "enter")
+		s.keys("/mnt/tank/photos", "enter")
+		s.waitScreen("/mnt/tank/photos", "not saved yet")
+		s.keys("down", "d") // navidrome: back to the default
+		s.waitScreen("default: /mnt/tank/data/navidrome")
+		// The API settings: a local address nothing listens on (nothing
+		// may leave this machine), and the token, typed hidden. The secret
+		// must not reach the screen, an argv or an environment (checked at
+		// the end).
+		s.keys("down", "down", "enter", "https://127.0.0.1:9", "enter")
+		s.keys("down", "enter", e2eAPITokenID, "enter", "down", "enter", e2eAPISecret)
+		s.waitScreen("(36 characters)")
+		s.keys("enter")
+		s.waitScreen("new secret typed (hidden)")
+		if strings.Contains(s.screen(), e2eAPISecret) {
+			t.Fatal("the API secret is on the screen")
+		}
+		s.keys("s")
+		s.waitScreen("Settings saved")
+		s.quitUI()
+		cfg := readFile(t, cfgPath)
+		mustContain(t, cfg, "NAS_PATH_IMMICH=/mnt/tank/photos\n", "NAS_PATH_OLDAPP=/mnt/tank/old\n",
+			"PVE_API_URL=https://127.0.0.1:9\n", "PVE_API_TOKEN_ID="+e2eAPITokenID+"\n", "PVE_API_TOKEN_SECRET="+e2eAPISecret+"\n")
 		if strings.Contains(cfg, "NAS_PATH_NAVIDROME") {
 			t.Error("navidrome override not reset")
 		}
-		if p := os.Getenv("NIXLXC_E2E_SETTINGS_TRANSCRIPT"); p != "" {
-			os.WriteFile(p, []byte(s.output()), 0o600)
+		e.afterRun(s)
+	})
+
+	t.Run("dashboard: NAS plan with an ssh login, reviewed and run", func(t *testing.T) {
+		e.t = t
+		marker := filepath.Join(e.stub, "nasfs", "mnt/tank/data/immich", ".nas")
+		os.Remove(marker)
+		s := e.startUI([]string{"STUB_ALLOW_BATCH_MASTER=1", "STUB_NEEDS_PASSWORD=pve2", "STUB_PASSWORD_PROMPT=1"})
+		s.waitScreen("1 Hosts", "headscale", "music", "read over SSH")
+		s.keys("3")
+		s.waitScreen("pve2: login needed, press c.", "no marker")
+		// The hand-over: ssh gets the real terminal, asks, and gives it back.
+		s.keys("c")
+		s.waitScreen("ssh needs to ask you something", "authorized_keys")
+		s.keys("enter")
+		s.expect("root@pve2's password: ")
+		s.keys("not-a-real-password", "enter")
+		s.waitScreen("Logged in to pve2")
+		s.waitGone("login needed", "checking")
+		s.waitScreen("immich", "no marker")
+		s.keys("a")
+		s.waitScreen("Review the plan: Create the NAS marker", "Create the .nas marker", "y accept this plan")
+		if _, err := os.Stat(marker); err == nil {
+			t.Fatal("the marker exists before the plan was accepted")
+		}
+		s.keys("y")
+		s.waitScreen("Finished: Create the NAS marker", "Created the .nas marker")
+		if _, err := os.Stat(marker); err != nil {
+			t.Errorf("marker not created: %v", err)
+		}
+		s.keys("enter")
+		s.waitScreen("3 NAS ✓")
+		s.quitUI()
+		e.afterRun(s)
+	})
+
+	t.Run("dashboard: secrets checked with a viewer token, then quit cleanly", func(t *testing.T) {
+		e.t = t
+		s := e.startUI([]string{"STUB_ALLOW_BATCH_MASTER=1"}, "secrets")
+		s.waitScreen("2 Secrets", "These items have not been checked yet", "NEWT_SECRET")
+		s.keys("c")
+		s.waitScreen("Log in to Proton Pass", "It prints a link")
+		s.keys("t")
+		s.waitScreen("Proton Pass viewer token", "pass-cli pat create")
+		s.keys(e2eViewer, "enter")
+		s.waitScreen("Logged in to Proton Pass with a viewer token", "Checked 7 fields")
+		if strings.Contains(s.output(), e2eViewer) {
+			t.Fatal("the token reached the terminal")
+		}
+		// The session exists while the dashboard runs ...
+		if sess, _ := filepath.Glob(filepath.Join(e.runBase, "nixlxc.*", "pass-session.*", "session")); len(sess) != 1 {
+			t.Errorf("pass-cli session files while running: %v", sess)
+		}
+		s.quitUI()
+		// ... and is logged out and wiped on quit, with the SSH masters
+		// and the private directory (afterRun).
+		argv := strings.Split(strings.TrimSpace(readFile(t, filepath.Join(e.stub, "argv.log"))), "\n")
+		lastLogin, lastLogout := -1, -1
+		for i, l := range argv {
+			if strings.Contains(l, `"prog":"pass-cli"`) && strings.Contains(l, `["login"]`) {
+				lastLogin = i
+			}
+			if strings.Contains(l, `"prog":"pass-cli"`) && strings.Contains(l, `["logout"]`) {
+				lastLogout = i
+			}
+		}
+		if lastLogin < 0 || lastLogout < lastLogin {
+			t.Errorf("no pass-cli logout after the dashboard's login (login %d, logout %d)", lastLogin, lastLogout)
 		}
 		e.afterRun(s)
+	})
+
+	t.Run("dashboard: browser login, Ctrl-C cancels only the login, then a value is saved", func(t *testing.T) {
+		e.t = t
+		s := e.startUI([]string{"STUB_ALLOW_BATCH_MASTER=1"}, "secrets")
+		s.waitScreen("2 Secrets", "These items have not been checked yet")
+		s.keys("c")
+		s.waitScreen("Log in to Proton Pass", "It prints a link")
+		s.keys("enter")
+		s.waitScreen("https://account.example.invalid/desktop/login", "Enter Pass extra password:")
+		for !s.echoOff() {
+			time.Sleep(10 * time.Millisecond)
+		}
+		s.master.Write([]byte{3})
+		s.waitScreen("The login was cancelled")
+		s.keys("enter")
+		s.waitScreen("Enter Pass extra password:")
+		for !s.echoOff() {
+			time.Sleep(10 * time.Millisecond)
+		}
+		s.master.Write([]byte(e2eExtra + "\n"))
+		s.waitScreen("Checked 7 fields", "logged in as editor")
+		s.keys("end", "e")
+		s.waitScreen("Set ND_PASSWORDENCRYPTIONKEY")
+		s.keys("ctrl+g")
+		s.waitScreen("ND_PASSWORDENCRYPTIONKEY is saved in Proton Pass")
+		s.quitUI()
+		e.afterRun(s)
+	})
+
+	t.Run("dashboard: SIGTERM restores the terminal and cleans up", func(t *testing.T) {
+		e.t = t
+		s := e.startUI([]string{"STUB_ALLOW_BATCH_MASTER=1"})
+		s.waitScreen("1 Hosts", "headscale", "read over SSH")
+		s.cmd.Process.Signal(syscall.SIGTERM)
+		if c := s.wait(); c != 143 {
+			t.Errorf("exit %d after SIGTERM", c)
+		}
+		if s.scr.altOn {
+			t.Error("the terminal was left on the alternate screen")
+		}
+		mustContain(t, s.screen(), "nixlxc stopped because it received a request to terminate")
+		e.afterRun(s)
+	})
+
+	t.Run("no terminal: the argument-less forms say what to pass", func(t *testing.T) {
+		e.t = t
+		for _, args := range [][]string{{"deploy"}, {"rotate"}, {"join"}, {"secrets"}} {
+			c := exec.Command(e.bin, args...)
+			c.Dir, c.Env = e.repo, e.env
+			out, err := c.CombinedOutput()
+			var ee *exec.ExitError
+			if !errors.As(err, &ee) || ee.ExitCode() != 2 || !strings.Contains(string(out), "usage: nixlxc "+args[0]+" ") {
+				t.Errorf("%v without a terminal: %v\n%s", args, err, out)
+			}
+		}
 	})
 
 	t.Run("Ctrl-C at the token prompt cleans up", func(t *testing.T) {
@@ -720,37 +1218,25 @@ func TestE2E(t *testing.T) {
 		e.afterRun(s)
 	})
 
-	t.Run("guided menu", func(t *testing.T) {
+	t.Run("dashboard: starts on the hosts of the stub cluster", func(t *testing.T) {
 		e.t = t
-		s := e.start(nil)
-		s.expect("Enter a number, or q to quit:")
-		s.send("1")
-		s.expect("Press Enter to return to the menu.")
-		s.send("")
-		s.expect("Enter a number, or q to quit:")
-		s.send("2")
-		s.expect("everything is already deployed, so there's nothing to do")
-		s.expect("Press Enter to return to the menu.")
-		s.send("")
-		s.expect("Enter a number, or q to quit:")
-		s.send("3")
-		s.expect("Enter a number, press Enter to go back, or q to quit:")
-		s.send("4") // music
-		s.expect("Enter a number, press Enter to go back, or q to quit:")
-		s.send("1") // check only
-		s.expect("(hidden):")
-		s.sendHidden(e2eViewer)
-		s.expect("all items OK")
-		s.expect("Press Enter to return to the menu.")
-		s.send("")
-		s.expect("Enter a number, or q to quit:")
-		s.send("q")
-		if c := s.wait(); c != 0 {
-			t.Fatalf("exit %d\n%s", c, s.output())
+		s := e.startUI([]string{"STUB_ALLOW_BATCH_MASTER=1"})
+		s.waitScreen("1 Hosts", "2 Secrets", "3 NAS", "4 Settings", "Nodes ✓ pve1 (entry)", "pve3 offline", "read over SSH")
+		scr := s.screen()
+		row := func(h string) string { return strings.Join(strings.Fields(lineWith(scr, " "+h+" ")), " ") }
+		for h, want := range map[string]string{
+			"headscale": "headscale ✓ running 100 pve2",
+			"music":     "music ✓ running 101 pve1",
+			"immich":    "immich ✓ running 102 pve1",
+		} {
+			if got := row(h); !strings.Contains(got, want) {
+				t.Errorf("hosts row %q, want it to contain %q\n%s", got, want, scr)
+			}
 		}
 		if p := os.Getenv("NIXLXC_E2E_TRANSCRIPT"); p != "" {
-			os.WriteFile(p, []byte(s.output()), 0o600)
+			os.WriteFile(p, []byte(scr), 0o600)
 		}
+		s.quitUI()
 		e.afterRun(s)
 	})
 
@@ -808,4 +1294,98 @@ func TestE2E(t *testing.T) {
 		t.Error("no pass-cli login with a token seen")
 	}
 	t.Logf("checked %d argv lines, %d logins, %d secret strings", strings.Count(argv, "\n"), logins, len(leak))
+}
+
+// --- the dashboard on the pty -------------------------------------------------------
+
+// screen: what the dashboard shows right now.
+func (s *session) screen() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.scr.text()
+}
+
+// waitScreen waits until the screen shows every one of subs at once.
+func (s *session) waitScreen(subs ...string) {
+	s.t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		scr := s.screen()
+		all := true
+		for _, sub := range subs {
+			all = all && strings.Contains(scr, sub)
+		}
+		if all {
+			return
+		}
+		select {
+		case <-s.done:
+			s.t.Fatalf("the dashboard exited (%d) before showing %q. Screen:\n%s", s.code, subs, s.screen())
+		default:
+		}
+		if time.Now().After(deadline) {
+			s.t.Fatalf("timeout waiting for %q on the screen:\n%s", subs, scr)
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+}
+
+// keys types keys into the dashboard, one at a time: "enter", "esc", "up",
+// "down", "tab", or literal text.
+func (s *session) keys(keys ...string) {
+	s.t.Helper()
+	named := map[string]string{"enter": "\r", "esc": "\x1b", "up": "\x1b[A", "down": "\x1b[B", "tab": "\t", "ctrl+u": "\x15", "ctrl+c": "\x03", "ctrl+g": "\x07", "end": "\x1b[F", "backspace": "\x7f"}
+	for _, k := range keys {
+		b, ok := named[k]
+		if !ok {
+			b = k
+		}
+		if _, err := s.master.Write([]byte(b)); err != nil {
+			s.t.Fatal(err)
+		}
+		// A lone escape is told from the start of a sequence by a pause.
+		if k == "esc" {
+			time.Sleep(300 * time.Millisecond)
+		} else {
+			time.Sleep(120 * time.Millisecond)
+		}
+	}
+}
+
+// quitUI presses q and expects a clean exit with the terminal given back.
+func (s *session) quitUI() {
+	s.t.Helper()
+	s.keys("q")
+	if c := s.wait(); c != 0 {
+		s.t.Fatalf("exit %d after q. Screen:\n%s", c, s.screen())
+	}
+	s.mu.Lock()
+	alt := s.scr.altOn
+	s.mu.Unlock()
+	if alt {
+		s.t.Error("the terminal was left on the alternate screen")
+	}
+	if strings.Contains(s.output(), "==> ") {
+		s.t.Errorf("line-mode output reached the dashboard's terminal:\n%q", s.output())
+	}
+}
+
+// waitGone waits until the screen shows none of subs.
+func (s *session) waitGone(subs ...string) {
+	s.t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		scr := s.screen()
+		any := false
+		for _, sub := range subs {
+			any = any || strings.Contains(scr, sub)
+		}
+		if !any {
+			return
+		}
+		if time.Now().After(deadline) {
+			s.t.Fatalf("timeout waiting for %q to go from the screen:\n%s", subs, scr)
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
 }

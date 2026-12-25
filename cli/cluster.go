@@ -6,18 +6,30 @@ package main
 // password on the terminal. Host keys are checked as usual: an unknown key is
 // a question from ssh (or an error without a terminal), never silently
 // accepted.
+//
+// Under the full-screen UI nothing may prompt on the screen, so reads open
+// control masters with BatchMode: a key login works silently, and a login
+// that would have to ask is reported as a *state.LoginNeeded. Only when the
+// user asks (Backend.Connect) is ssh given the terminal, through
+// Frontend.RunInTerminal, to ask for the password or about the host key
+// itself. The password never passes through nixlxc either way.
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
-	"time"
+	"sync"
+
+	"github.com/KleinDev0/NixOS/cli/state"
 )
 
 type CT struct {
@@ -141,42 +153,69 @@ func parseNextID(out []byte) (string, error) {
 
 // --- SSH --------------------------------------------------------------------
 
+// Cluster is safe for concurrent use: the UI reads several things at once.
 type Cluster struct {
-	cfg       *Config
+	cfg *Config
+	// interactive: a terminal is there for ssh to ask on (line mode). When
+	// false, control masters are opened with BatchMode and a login that would
+	// have to ask something is reported as a *state.LoginNeeded instead.
+	interactive bool
+
+	masterMu sync.Mutex // one control master is opened at a time
+
+	mu        sync.Mutex // guards the fields below
 	entryNode string
 	masters   map[string]bool // destinations with a running control master
 	idx       *Index
 }
 
-// connectCluster opens the control master to the entry node and learns its
-// node name.
-func connectCluster(cfg *Config) (*Cluster, error) {
-	if err := requireCmds("ssh"); err != nil {
-		return nil, err
+func newCluster(cfg *Config, interactive bool) *Cluster {
+	return &Cluster{cfg: cfg, interactive: interactive, masters: map[string]bool{}}
+}
+
+// connect makes sure the entry node's master is up and its name is known.
+func (c *Cluster) connect(ctx context.Context) error {
+	if c.entry() != "" && c.hasMaster(c.masterKey("")) {
+		return nil
 	}
-	if cfg.PVEHost == "" {
-		return nil, errors.New("no Proxmox entry node configured (run nixlxc setup)")
-	}
-	c := &Cluster{cfg: cfg, masters: map[string]bool{}}
-	out, err := c.output("", "hostname -s")
+	out, err := c.outputCtx(ctx, "", "hostname -s")
 	if err != nil {
-		return nil, err
+		return err
 	}
 	n := strings.TrimSpace(string(out))
 	if !validNode(n) {
-		return nil, fmt.Errorf("root@%s reported an unexpected node name: %q", cfg.PVEHost, printable(n))
+		return fmt.Errorf("root@%s reported an unexpected node name: %q", c.cfg.PVEHost, printable(n))
 	}
+	c.mu.Lock()
 	c.entryNode = n
-	return c, nil
+	c.mu.Unlock()
+	return nil
 }
+
+// entry: the entry node's cluster name ("" until connected).
+func (c *Cluster) entry() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.entryNode
+}
+
+func (c *Cluster) isEntry(node string) bool { return node == "" || node == c.entry() }
 
 // dest: SSH options that pick the destination, as a user would type them.
 // "" or the entry node's name means the entry node itself.
 func (c *Cluster) dest(node string) []string {
-	if node == "" || node == c.entryNode {
+	if c.isEntry(node) {
 		return []string{"root@" + c.cfg.PVEHost}
 	}
 	return []string{"-J", "root@" + c.cfg.PVEHost, "root@" + node}
+}
+
+func (c *Cluster) masterKey(node string) string { return strings.Join(c.dest(node), " ") }
+
+func (c *Cluster) hasMaster(key string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.masters[key]
 }
 
 // connArgs: what nixlxc itself passes to ssh to reach a node. Other nodes
@@ -184,7 +223,7 @@ func (c *Cluster) dest(node string) []string {
 // over it), not with -J: -J would log in to the entry node again, and with
 // password logins that means typing its password once more for every node.
 func (c *Cluster) connArgs(node, cp string) []string {
-	if node == "" || node == c.entryNode {
+	if c.isEntry(node) {
 		return c.dest("")
 	}
 	// ssh expands % tokens in ProxyCommand itself, so the %C in the control
@@ -225,33 +264,47 @@ func commonSSHOpts(cp string) []string {
 	}
 }
 
-// ensureMaster starts a control master for the node (once). This is the only
-// place a login happens: on a terminal, ssh may ask for the root password
-// (and about an unknown host key) itself, straight on the terminal, so
-// nixlxc never sees the password. Every later command reuses the connection.
-// Without a terminal nothing can be asked, so only key logins work.
-func (c *Cluster) ensureMaster(node string) error {
-	key := strings.Join(c.dest(node), " ")
-	if c.masters[key] {
-		return nil
+// masterArgs: the ssh arguments that start a control master for the node.
+// batch: it may not ask anything.
+func (c *Cluster) masterArgs(node, cp string, batch bool) []string {
+	opts := commonSSHOpts(cp)
+	if batch {
+		opts = baseSSHOpts(cp)
 	}
-	if node != "" && node != c.entryNode {
-		if err := c.ensureMaster(""); err != nil {
+	args := append(opts, "-o", "ControlMaster=yes", "-o", "ControlPersist=10m", "-f", "-N")
+	return append(args, c.connArgs(node, cp)...)
+}
+
+// ensureMaster starts a control master for the node (once). This is the only
+// place a login happens. In line mode on a terminal, ssh may ask for the root
+// password (and about an unknown host key) itself, straight on the terminal,
+// so nixlxc never sees the password. Otherwise nothing may be asked: a key
+// login works, anything else is a *state.LoginNeeded (see Connect). Every
+// later command reuses the connection.
+func (c *Cluster) ensureMaster(node string) error { return c.ensureMasterCtx(nil, node) }
+
+func (c *Cluster) ensureMasterCtx(ctx context.Context, node string) error {
+	if !c.isEntry(node) {
+		if err := c.openMaster(ctx, "", nil); err != nil {
 			return err
 		}
+	}
+	return c.openMaster(ctx, node, nil)
+}
+
+// openMaster opens the node's master. fe nil: as the Cluster's mode says
+// (terminal prompts in line mode, BatchMode otherwise). fe set: through
+// fe.RunInTerminal, where ssh asks on the real terminal.
+func (c *Cluster) openMaster(ctx context.Context, node string, fe state.Frontend) error {
+	key := c.masterKey(node)
+	c.masterMu.Lock()
+	defer c.masterMu.Unlock()
+	if c.hasMaster(key) {
+		return nil
 	}
 	cp, err := c.controlPath()
 	if err != nil {
 		return err
-	}
-	opts := baseSSHOpts(cp)
-	if isTerminal() {
-		opts = commonSSHOpts(cp)
-		who := "root@" + c.cfg.PVEHost
-		if node != "" && node != c.entryNode {
-			who = "root@" + node
-		}
-		logf("connecting to %s (if ssh asks for a password, it's root's password on that node)", who)
 	}
 	d, _ := privateDir()
 	errf, err := os.CreateTemp(d, "ssh-err.")
@@ -260,14 +313,40 @@ func (c *Cluster) ensureMaster(node string) error {
 	}
 	defer os.Remove(errf.Name())
 	defer errf.Close()
-	args := append(opts, "-o", "ControlMaster=yes", "-o", "ControlPersist=10m", "-f", "-N")
-	args = append(args, c.connArgs(node, cp)...)
-	runErr := runCmd("ssh", args, cmdOpts{stderr: errf})
+
+	var runErr error
+	switch {
+	case fe != nil:
+		cmd := exec.Command("ssh", c.masterArgs(node, cp, false)...)
+		cmd.Env = scrubbedEnv()
+		// ssh asks for passwords and about host keys on /dev/tty, so its
+		// prompts reach the terminal; its error messages land here.
+		cmd.Stderr = errf
+		runErr = fe.RunInTerminal(cmd, c.loginWhy(node))
+		if ctx != nil && ctx.Err() != nil {
+			return state.ErrCancelled
+		}
+	case c.interactive:
+		logf("connecting to %s (if ssh asks for a password, it's root's password on that node)", c.who(node))
+		runErr = runCmd("ssh", c.masterArgs(node, cp, false), cmdOpts{ctx: ctx, stderr: errf})
+	default:
+		runErr = runCmd("ssh", c.masterArgs(node, cp, true), cmdOpts{ctx: ctx, stderr: errf})
+	}
+	if errors.Is(runErr, state.ErrCancelled) {
+		return runErr
+	}
 	if runErr != nil {
 		msg, _ := os.ReadFile(errf.Name())
+		if fe == nil && !c.interactive {
+			if ln := c.loginNeeded(node, string(msg)); ln != nil {
+				return ln
+			}
+		}
 		return c.sshError(node, string(msg))
 	}
+	c.mu.Lock()
 	c.masters[key] = true
+	c.mu.Unlock()
 	destCopy := c.connArgs(node, cp)
 	addCleanup(func() {
 		a := append(baseSSHOpts(cp), "-O", "exit")
@@ -277,9 +356,64 @@ func (c *Cluster) ensureMaster(node string) error {
 	return nil
 }
 
+// Connect logs in to a node through fe's terminal ("" is the entry node).
+// A key that works is used silently; otherwise ssh asks on the terminal.
+func (c *Cluster) Connect(ctx context.Context, fe state.Frontend, node string) error {
+	open := func(n string) error {
+		err := c.openMaster(ctx, n, nil)
+		var ln *state.LoginNeeded
+		if errors.As(err, &ln) {
+			return c.openMaster(ctx, n, fe)
+		}
+		return err
+	}
+	if err := open(""); err != nil {
+		return err
+	}
+	if err := c.connect(ctx); err != nil {
+		return err
+	}
+	if c.isEntry(node) {
+		return nil
+	}
+	return open(node)
+}
+
+// who: the login a node is reached as, for messages.
+func (c *Cluster) who(node string) string {
+	if !c.isEntry(node) {
+		return "root@" + node
+	}
+	return "root@" + c.cfg.PVEHost
+}
+
+// loginWhy: the sentence shown before ssh takes the terminal.
+func (c *Cluster) loginWhy(node string) string {
+	return fmt.Sprintf("ssh will now log in to %s as %s. If it asks for a password, that is root's password on %s, typed into ssh itself: nixlxc never sees or stores it. "+
+		"If ssh asks whether to trust the host key, compare the fingerprint with the node's own (Proxmox web UI, the node, Shell: ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub) before you answer yes. "+
+		"To stop being asked for the password, add your SSH public key to /root/.ssh/authorized_keys on one Proxmox node (the cluster shares that file).",
+		c.nodeLabel(node), c.who(node), c.nodeLabel(node))
+}
+
+// loginNeeded: when a BatchMode login failed only because ssh would have had
+// to ask something. A changed host key is never one of those.
+func (c *Cluster) loginNeeded(node, stderr string) *state.LoginNeeded {
+	label := c.nodeLabel(node)
+	switch {
+	case strings.Contains(stderr, "REMOTE HOST IDENTIFICATION HAS CHANGED"):
+		return nil
+	case strings.Contains(stderr, "Host key verification failed"), strings.Contains(stderr, "host key is known"),
+		strings.Contains(stderr, "authenticity of host"):
+		return &state.LoginNeeded{Node: label, Reason: fmt.Sprintf("This machine doesn't know %s's SSH host key yet. Connect once to compare its fingerprint and accept it.", label)}
+	case strings.Contains(stderr, "Permission denied"):
+		return &state.LoginNeeded{Node: label, Reason: fmt.Sprintf("%s needs a login: no SSH key was accepted, so ssh has to ask for root's password.", label)}
+	}
+	return nil
+}
+
 func (c *Cluster) sshError(node, stderr string) error {
 	who := "root@" + c.cfg.PVEHost
-	if node != "" && node != c.entryNode {
+	if !c.isEntry(node) {
 		who = "root@" + node + " (through root@" + c.cfg.PVEHost + ")"
 	}
 	hint := c.sshHint(node, false)
@@ -289,7 +423,7 @@ func (c *Cluster) sshError(node, stderr string) error {
 	case strings.Contains(stderr, "Host key verification failed"), strings.Contains(stderr, "host key is known"):
 		return fmt.Errorf("the SSH host key of %s was not accepted, so nothing was sent to it. Run this once, compare the fingerprint with the node's (Proxmox UI > node > Shell: ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub) and answer yes:\n    %s", who, hint)
 	case strings.Contains(stderr, "Permission denied"):
-		if !isTerminal() {
+		if !c.interactive && !uiOwnsTerminal() {
 			return fmt.Errorf("the root SSH login to %s was refused. Without a terminal ssh can't ask for a password, so this needs an SSH key in /root/.ssh/authorized_keys on the node. Try: %s", who, hint)
 		}
 		return fmt.Errorf("the root SSH login to %s was refused. Check the password, and that the node allows root to log in with one (PermitRootLogin yes in /etc/ssh/sshd_config, which is Proxmox's default). To see ssh's own messages, try: %s", who, hint)
@@ -304,7 +438,7 @@ func (c *Cluster) sshError(node, stderr string) error {
 // run executes a shell command line on a node as root. cmd must be built
 // with shq/shjoin. Secrets go in o.stdin, never in cmd.
 func (c *Cluster) run(node, cmd string, o cmdOpts) error {
-	if err := c.ensureMaster(node); err != nil {
+	if err := c.ensureMasterCtx(o.ctx, node); err != nil {
 		return err
 	}
 	cp, _ := c.controlPath()
@@ -314,23 +448,47 @@ func (c *Cluster) run(node, cmd string, o cmdOpts) error {
 	return runCmd("ssh", args, o)
 }
 
-// output runs cmd on a node and returns its stdout (stderr to the terminal).
-func (c *Cluster) output(node, cmd string) ([]byte, error) {
-	if err := c.ensureMaster(node); err != nil {
+// output runs cmd on a node and returns its stdout. Its stderr is captured
+// and the last line of it is part of the error: only for commands whose
+// output is never secret.
+func (c *Cluster) output(node, cmd string) ([]byte, error) { return c.outputCtx(nil, node, cmd) }
+
+func (c *Cluster) outputCtx(ctx context.Context, node, cmd string) ([]byte, error) {
+	if err := c.ensureMasterCtx(ctx, node); err != nil {
 		return nil, err
 	}
-	var b bytes.Buffer
-	err := c.run(node, cmd, cmdOpts{stdout: &b})
+	var b, e bytes.Buffer
+	err := c.run(node, cmd, cmdOpts{ctx: ctx, stdout: &b, stderr: &e})
+	if errors.Is(err, state.ErrCancelled) {
+		return nil, err
+	}
 	if err != nil {
-		return nil, fmt.Errorf("on %s: `%s` failed: %w", c.nodeLabel(node), printable(cmd), err)
+		msg := lastLine(e.String())
+		if msg != "" {
+			msg = " (" + msg + ")"
+		}
+		return nil, fmt.Errorf("on %s: `%s` failed: %w%s", c.nodeLabel(node), printable(cmd), err, msg)
 	}
 	return b.Bytes(), nil
 }
 
+// lastLine: the last non-empty line of s, printable and at most 300 bytes.
+func lastLine(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.LastIndex(s, "\n"); i >= 0 {
+		s = s[i+1:]
+	}
+	s = printable(s)
+	if len(s) > 300 {
+		s = s[:300]
+	}
+	return s
+}
+
 func (c *Cluster) nodeLabel(node string) string {
 	if node == "" {
-		if c.entryNode != "" {
-			return c.entryNode
+		if e := c.entry(); e != "" {
+			return e
 		}
 		return c.cfg.PVEHost
 	}
@@ -338,9 +496,31 @@ func (c *Cluster) nodeLabel(node string) string {
 }
 
 // --- cluster state ------------------------------------------------------------
+// The raw cluster reads (resourcesJSON, nodesJSON, ctConfigJSON) are kept
+// apart from parsing, so another transport can supply the same JSON.
 
-func (c *Cluster) refresh() error {
-	out, err := c.output("", "pvesh get /cluster/resources --type vm --output-format json")
+// resourcesJSON: GET /cluster/resources?type=vm, as JSON.
+func (c *Cluster) resourcesJSON(ctx context.Context) ([]byte, error) {
+	return c.outputCtx(ctx, "", "pvesh get /cluster/resources --type vm --output-format json")
+}
+
+// nodesJSON: GET /nodes, as JSON.
+func (c *Cluster) nodesJSON(ctx context.Context) ([]byte, error) {
+	return c.outputCtx(ctx, "", "pvesh get /nodes --output-format json")
+}
+
+// ctConfigJSON: GET /nodes/<node>/lxc/<vmid>/config, as JSON.
+func (c *Cluster) ctConfigJSON(ctx context.Context, node, vmid string) ([]byte, error) {
+	if !validNode(node) || !validVMID(vmid) {
+		return nil, fmt.Errorf("invalid node %q or container %q", printable(node), printable(vmid))
+	}
+	return c.outputCtx(ctx, "", shjoin("pvesh", "get", "/nodes/"+node+"/lxc/"+vmid+"/config", "--output-format", "json"))
+}
+
+func (c *Cluster) refresh() error { return c.refreshCtx(nil) }
+
+func (c *Cluster) refreshCtx(ctx context.Context) error {
+	out, err := c.resourcesJSON(ctx)
 	if err != nil {
 		return err
 	}
@@ -348,39 +528,83 @@ func (c *Cluster) refresh() error {
 	if err != nil {
 		return err
 	}
+	c.mu.Lock()
 	c.idx = ix
+	c.mu.Unlock()
 	return nil
 }
 
+func (c *Cluster) index() *Index {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.idx
+}
+
 func (c *Cluster) find(name string) (CT, bool, error) {
-	if c.idx == nil {
+	if c.index() == nil {
 		if err := c.refresh(); err != nil {
 			return CT{}, false, err
 		}
 	}
-	return c.idx.Find(name)
+	return c.index().Find(name)
 }
 
 func (c *Cluster) nodeOf(vmid string) (string, error) {
-	if c.idx == nil || c.idx.byID[vmid].Node == "" {
+	if ix := c.index(); ix == nil || ix.byID[vmid].Node == "" {
 		if err := c.refresh(); err != nil {
 			return "", err
 		}
 	}
-	ct, ok := c.idx.byID[vmid]
+	ct, ok := c.index().byID[vmid]
 	if !ok {
 		return "", fmt.Errorf("container %s not found in the cluster", vmid)
 	}
 	return ct.Node, nil
 }
 
-func (c *Cluster) nodes() ([]Node, error) {
-	out, err := c.output("", "pvesh get /nodes --output-format json")
+func (c *Cluster) nodes() ([]Node, error) { return c.nodesCtx(nil) }
+
+func (c *Cluster) nodesCtx(ctx context.Context) ([]Node, error) {
+	out, err := c.nodesJSON(ctx)
 	if err != nil {
 		return nil, err
 	}
 	return parseNodes(out)
 }
+
+// parseCTMounts: the bind-mount sources (mpN) of a container's config JSON.
+func parseCTMounts(data []byte) ([]string, error) {
+	mps, err := parseCTMountPoints(data)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, src := range mps {
+		out = append(out, src)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// parseCTMountPoints: mpN -> its source.
+func parseCTMountPoints(data []byte) (map[string]string, error) {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil, fmt.Errorf("unexpected container config from pvesh: %w", err)
+	}
+	out := map[string]string{}
+	for k, v := range raw {
+		if !reMPKey.MatchString(k) {
+			continue
+		}
+		src, _, _ := strings.Cut(jsonString(v), ",")
+		src = strings.TrimPrefix(src, "volume=")
+		out[k] = printable(src)
+	}
+	return out, nil
+}
+
+var reMPKey = regexp.MustCompile(`^mp[0-9]{1,3}$`)
 
 // --- containers -------------------------------------------------------------
 
@@ -436,24 +660,3 @@ func (c *Cluster) ctRunning(vmid string) (bool, error) {
 	}
 	return strings.Contains(string(out), "status: running"), nil
 }
-
-// findRunning: the host's container, which must exist and be running.
-func (c *Cluster) findRunning(host string) (CT, error) {
-	ct, ok, err := c.find(host)
-	if err != nil {
-		return CT{}, err
-	}
-	if !ok {
-		return CT{}, fmt.Errorf("no container named '%s' in the cluster", host)
-	}
-	running, err := c.ctRunning(ct.VMID)
-	if err != nil {
-		return CT{}, err
-	}
-	if !running {
-		return CT{}, fmt.Errorf("container %s (%s) is not running", ct.VMID, host)
-	}
-	return ct, nil
-}
-
-func sleep(d time.Duration) { time.Sleep(d) }

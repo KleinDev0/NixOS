@@ -26,9 +26,24 @@ type Config struct {
 	// NASPaths: per-app export path overrides, keyed by the part after
 	// NAS_PATH_ (the app name uppercased, see nasPathKey).
 	NASPaths map[string]string
+
+	// The optional Proxmox API for cluster reads (see pveapi.go). The API is
+	// used when both token parts are set.
+	APIURL         string // https://host[:port]; "" means https://<PVEHost>:8006
+	APITokenID     string // user@realm!name
+	APITokenSecret secret // the token's secret (a UUID)
+	APIFingerprint string // pinned SHA-256 of the server certificate, AA:BB:...
 }
 
-var configKeys = []string{"PVE_HOST", "NAS_SERVER", "NAS_EXPORT_BASE", "NFS_OPTIONS", "NAS_PATH_<APP>"}
+// secret holds a credential. It prints as a placeholder, so a Config can
+// never leak it through fmt (%v, %+v, %#v, %s, %q).
+type secret string
+
+func (secret) String() string   { return "(hidden)" }
+func (secret) GoString() string { return "(hidden)" }
+
+var configKeys = []string{"PVE_HOST", "NAS_SERVER", "NAS_EXPORT_BASE", "NFS_OPTIONS", "NAS_PATH_<APP>",
+	"PVE_API_URL", "PVE_API_TOKEN_ID", "PVE_API_TOKEN_SECRET", "PVE_API_FINGERPRINT"}
 
 func configPath() (string, error) {
 	base := os.Getenv("XDG_CONFIG_HOME")
@@ -78,6 +93,14 @@ func parseConfig(r io.Reader) (*Config, error) {
 				val = defaultNFSOptions
 			}
 			c.NFSOptions = val
+		case "PVE_API_URL":
+			c.APIURL = val
+		case "PVE_API_TOKEN_ID":
+			c.APITokenID = val
+		case "PVE_API_TOKEN_SECRET":
+			c.APITokenSecret = secret(val)
+		case "PVE_API_FINGERPRINT":
+			c.APIFingerprint = val
 		default:
 			if suffix, ok := strings.CutPrefix(key, nasPathPrefix); ok && reNASPathSuffix.MatchString(suffix) {
 				if c.NASPaths == nil {
@@ -116,15 +139,21 @@ func (c *Config) validate() error {
 			return fmt.Errorf("%s%s must be an absolute path like /mnt/<pool>/media/<app> (letters, digits, . _ - / only)", nasPathPrefix, k)
 		}
 	}
-	return nil
+	return c.validateAPI()
 }
 
 func (c *Config) hasNAS() bool { return c.NASServer != "" && c.NASExportBase != "" }
 
-func (c *Config) render() []byte {
+func (c *Config) render() []byte { return []byte(c.renderAs(false)) }
+
+// renderForDisplay: the file as render() writes it, with the token secret
+// replaced by a placeholder, for showing what will be saved.
+func (c *Config) renderForDisplay() string { return c.renderAs(true) }
+
+func (c *Config) renderAs(redact bool) string {
 	var b strings.Builder
 	b.WriteString("# nixlxc settings. Local to this machine, not part of the repo.\n")
-	b.WriteString("# Edit with `nixlxc setup`. KEY=VALUE, parsed (never sourced).\n")
+	b.WriteString("# Edit it with `nixlxc setup` (the dashboard's Settings tab). KEY=VALUE, never sourced.\n")
 	fmt.Fprintf(&b, "PVE_HOST=%s\n", c.PVEHost)
 	fmt.Fprintf(&b, "NAS_SERVER=%s\n", c.NASServer)
 	fmt.Fprintf(&b, "NAS_EXPORT_BASE=%s\n", c.NASExportBase)
@@ -132,7 +161,23 @@ func (c *Config) render() []byte {
 	for _, k := range c.nasPathKeys() {
 		fmt.Fprintf(&b, "%s%s=%s\n", nasPathPrefix, k, c.NASPaths[k])
 	}
-	return []byte(b.String())
+	if c.APIURL != "" {
+		fmt.Fprintf(&b, "PVE_API_URL=%s\n", c.APIURL)
+	}
+	if c.APITokenID != "" {
+		fmt.Fprintf(&b, "PVE_API_TOKEN_ID=%s\n", c.APITokenID)
+	}
+	if c.APITokenSecret != "" {
+		v := string(c.APITokenSecret)
+		if redact {
+			v = "(hidden, stored)"
+		}
+		fmt.Fprintf(&b, "PVE_API_TOKEN_SECRET=%s\n", v)
+	}
+	if c.APIFingerprint != "" {
+		fmt.Fprintf(&b, "PVE_API_FINGERPRINT=%s\n", c.APIFingerprint)
+	}
+	return b.String()
 }
 
 // loadConfig returns the config, or (nil, nil) if the file doesn't exist.
@@ -267,4 +312,13 @@ func (c *Config) clone() *Config {
 		d.NASPaths[k] = v
 	}
 	return &d
+}
+
+// settingsPathForMsg: the settings file, for messages.
+func settingsPathForMsg() string {
+	p, err := configPath()
+	if err != nil {
+		return "the settings file"
+	}
+	return p
 }

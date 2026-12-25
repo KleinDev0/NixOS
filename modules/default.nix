@@ -9,6 +9,7 @@
     ./ssh.nix
     ./firewall.nix
     ./tailscale.nix
+    ./host-conf.nix
     ./auto-upgrade.nix
   ];
 }

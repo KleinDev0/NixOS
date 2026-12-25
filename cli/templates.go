@@ -5,7 +5,7 @@ package main
 //
 //	KEY={{ pass://<vault>/<item>/<field> }}
 //
-// and may be preceded by help comments the guided prompts show:
+// and may be preceded by help comments that the prompts for the value show:
 //
 //	# What: what the value is
 //	# Get it: where to find or how to make it

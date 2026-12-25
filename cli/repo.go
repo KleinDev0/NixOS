@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -111,36 +112,42 @@ func (r *Repo) ValidateHost(h string) error {
 
 // confDefaults lists every supported key with its default.
 var confDefaults = map[string]string{
-	"TEMPLATE": "local:vztmpl/nixos-lxc-template.tar.xz", // template volume (see docs/deploy.md)
-	"STORAGE":  "local-lvm",                              // storage for the root disk
-	"DISK":     "16",                                     // GiB
-	"CORES":    "2",
-	"MEMORY":   "2048", // MiB
-	"SWAP":     "512",  // MiB
-	"BRIDGE":   "vmbr0",
-	"VLAN":     "", // VLAN tag, empty for none
-	"HWADDR":   "", // fixed MAC (for a DHCP reservation), empty for random
-	"ONBOOT":   "1",
-	"MP0":      "", "MP1": "", "MP2": "", "MP3": "", // bind mounts, pct --mpN syntax
+	"TEMPLATE":     "local:vztmpl/" + baseImageFile, // template volume; nixlxc uploads this one
+	"STORAGE":      "local-lvm",                     // storage for the root disk
+	"DISK":         "16",                            // GiB
+	"CORES":        "2",
+	"MEMORY":       "2048", // MiB
+	"SWAP":         "512",  // MiB
+	"BRIDGE":       "vmbr0",
+	"VLAN":         "", // VLAN tag, empty for none
+	"HWADDR":       "", // fixed MAC (for a DHCP reservation), empty for random
+	"ONBOOT":       "1",
+	"TAILNET":      "yes",                               // join the tailnet; only read by nixlxc
+	"TAILNET_NAME": "",                                  // its name on the tailnet, empty for the host name (modules/host-conf.nix)
+	"WEB_PORT":     "",                                  // where port 80 on the tailnet leads, empty for nowhere (modules/host-conf.nix)
+	"MP0":          "", "MP1": "", "MP2": "", "MP3": "", // bind mounts, pct --mpN syntax
 }
 
 // confValid: what each value may look like. Values end up in a remote command
 // line (quoted anyway), so anything unexpected is rejected early.
 var confValid = map[string]*regexp.Regexp{
-	"TEMPLATE": regexp.MustCompile(`^[A-Za-z0-9._-]+:[A-Za-z0-9._/-]+$`),
-	"STORAGE":  regexp.MustCompile(`^[A-Za-z0-9._-]+$`),
-	"DISK":     regexp.MustCompile(`^[1-9][0-9]{0,5}$`),
-	"CORES":    regexp.MustCompile(`^[1-9][0-9]{0,3}$`),
-	"MEMORY":   regexp.MustCompile(`^[1-9][0-9]{0,7}$`),
-	"SWAP":     regexp.MustCompile(`^[0-9]{1,8}$`),
-	"BRIDGE":   regexp.MustCompile(`^[A-Za-z0-9._-]+$`),
-	"VLAN":     regexp.MustCompile(`^([1-9][0-9]{0,3})?$`),
-	"HWADDR":   regexp.MustCompile(`^(([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2})?$`),
-	"ONBOOT":   regexp.MustCompile(`^[01]$`),
-	"MP0":      regexp.MustCompile(`^[A-Za-z0-9/_.,=:-]*$`),
-	"MP1":      regexp.MustCompile(`^[A-Za-z0-9/_.,=:-]*$`),
-	"MP2":      regexp.MustCompile(`^[A-Za-z0-9/_.,=:-]*$`),
-	"MP3":      regexp.MustCompile(`^[A-Za-z0-9/_.,=:-]*$`),
+	"TEMPLATE":     regexp.MustCompile(`^[A-Za-z0-9._-]+:[A-Za-z0-9._/-]+$`),
+	"STORAGE":      regexp.MustCompile(`^[A-Za-z0-9._-]+$`),
+	"DISK":         regexp.MustCompile(`^[1-9][0-9]{0,5}$`),
+	"CORES":        regexp.MustCompile(`^[1-9][0-9]{0,3}$`),
+	"MEMORY":       regexp.MustCompile(`^[1-9][0-9]{0,7}$`),
+	"SWAP":         regexp.MustCompile(`^[0-9]{1,8}$`),
+	"BRIDGE":       regexp.MustCompile(`^[A-Za-z0-9._-]+$`),
+	"VLAN":         regexp.MustCompile(`^([1-9][0-9]{0,3})?$`),
+	"HWADDR":       regexp.MustCompile(`^(([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2})?$`),
+	"ONBOOT":       regexp.MustCompile(`^[01]$`),
+	"TAILNET":      regexp.MustCompile(`^(yes|no)$`),
+	"TAILNET_NAME": regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)?$`),
+	"WEB_PORT":     regexp.MustCompile(`^([1-9][0-9]{0,4})?$`),
+	"MP0":          regexp.MustCompile(`^[A-Za-z0-9/_.,=:-]*$`),
+	"MP1":          regexp.MustCompile(`^[A-Za-z0-9/_.,=:-]*$`),
+	"MP2":          regexp.MustCompile(`^[A-Za-z0-9/_.,=:-]*$`),
+	"MP3":          regexp.MustCompile(`^[A-Za-z0-9/_.,=:-]*$`),
 }
 
 type ContainerConf map[string]string
@@ -175,6 +182,9 @@ func parseContainerConf(rd io.Reader, name string) (ContainerConf, error) {
 			return nil, fmt.Errorf("%s:%d: invalid value for %s: %s", name, n, key, printable(val))
 		}
 		c[key] = val
+	}
+	if p, _ := strconv.Atoi(c["WEB_PORT"]); p > 65535 {
+		return nil, fmt.Errorf("%s: WEB_PORT is not a port: %d", name, p)
 	}
 	return c, sc.Err()
 }
@@ -265,4 +275,23 @@ func pctCreateArgs(vmid, host string, c ContainerConf) []string {
 		}
 	}
 	return args
+}
+
+// setConf returns container.conf text with the key set. An existing line is
+// changed in place; a new one goes to the end, under its comment.
+func setConf(s, key, val, comment string) string {
+	re := regexp.MustCompile(`(?m)^` + key + `=.*$`)
+	if re.MatchString(s) {
+		return re.ReplaceAllLiteralString(s, key+"="+val)
+	}
+	if s != "" && !strings.HasSuffix(s, "\n") {
+		s += "\n"
+	}
+	return s + "# " + comment + "\n" + key + "=" + val + "\n"
+}
+
+// tailnetOnly: the host opens its service port on the tailnet interface.
+func (r *Repo) tailnetOnly(host string) bool {
+	b, _ := os.ReadFile(filepath.Join(r.Root, "hosts", host, "default.nix"))
+	return strings.Contains(string(b), "interfaces.tailscale0")
 }

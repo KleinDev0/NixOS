@@ -1,11 +1,17 @@
 package main
 
-// rotate, status, nas and setup.
+// rotate, status and nas.
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
+
+	"github.com/KleinDev0/NixOS/cli/state"
+	"github.com/KleinDev0/NixOS/cli/tui"
 )
 
 // unitsForService: systemd units that read <service>.env.
@@ -13,81 +19,106 @@ func unitsForService(svc string) []string {
 	return []string{svc + ".service"}
 }
 
-// cmdRotate: re-render a host's secrets, push them, restart the services
+// PlanRotate: re-render a host's secrets, push them, restart the services
 // that read them (systemd only reads an EnvironmentFile at unit start), and
 // verify the admin key.
+func (b *backend) PlanRotate(ctx context.Context, host string) (state.Plan, error) {
+	p := state.Plan{Title: "Send " + host + "'s secrets again",
+		Summary: "Reads the secrets from Proton Pass, replaces the files in the container and restarts the services that read them. Safe to repeat."}
+	if err := b.repo.ValidateHost(host); err != nil {
+		return p, err
+	}
+	ts, err := b.repo.HostTemplates(host)
+	if err != nil {
+		return p, err
+	}
+	if len(ts) == 0 {
+		p.Blockers = append(p.Blockers, host+" has no secret templates, so there is nothing to send.")
+		return p, nil
+	}
+	cl, err := b.cluster(ctx)
+	if err != nil {
+		return p, err
+	}
+	ct, blocker, err := runningCT(ctx, cl, host)
+	if err != nil {
+		return p, err
+	}
+	if blocker != "" {
+		p.Blockers = append(p.Blockers, blocker)
+		return p, nil
+	}
+	p.NeedsRole = state.Viewer
+	p.Steps = append(p.Steps, state.PlanStep{Target: "Proton Pass", Action: "Read the secrets of " + host})
+	for _, t := range ts {
+		p.Steps = append(p.Steps, state.PlanStep{Target: host, Action: "Replace " + t.Service + ".env",
+			Detail: fmt.Sprintf("In %s of container %s on %s, readable by root only.", secretsDirInCT, ct.VMID, ct.Node)})
+	}
+	for _, t := range ts {
+		for _, u := range unitsForService(t.Service) {
+			p.Steps = append(p.Steps, state.PlanStep{Target: host, Action: "Restart " + u, Detail: "So it reads the new values."})
+		}
+	}
+	p.Steps = append(p.Steps, state.PlanStep{Target: host, Action: "Check the admin SSH key is installed"})
+	vmid := ct.VMID
+	p.Run = b.runner(func(ctx context.Context) error {
+		logf("%s is container %s on %s", host, ct.VMID, ct.Node)
+		rs, err := newRenderSet()
+		if err != nil {
+			return err
+		}
+		defer rs.Close()
+		stepf("Reading the secrets from Proton Pass")
+		if err := b.renderHosts(rs, []string{host}); err != nil {
+			return err
+		}
+		stepf("Sending the secrets to %s", host)
+		if err := pushSecrets(cl, rs, host, vmid); err != nil {
+			return err
+		}
+		for _, svc := range rs.svcs[host] {
+			for _, unit := range unitsForService(svc) {
+				logf("restarting %s", unit)
+				if err := cl.ctExec(vmid, shjoin("systemctl", "restart", unit), cmdOpts{}); err != nil {
+					if errors.Is(err, errCancelled) {
+						return err
+					}
+					return fmt.Errorf("restart of %s failed (journalctl -u %s in the container)", unit, unit)
+				}
+			}
+		}
+		if err := installAdminSSH(cl, vmid); err != nil {
+			return fmt.Errorf("the admin SSH key is not installed on %s (journalctl -u %s in the container). SSH logins will be refused until it is", host, adminSSHSvc)
+		}
+		logf("done: rotated %s on %s (container %s)", strings.Join(rs.svcs[host], " "), host, vmid)
+		return nil
+	})
+	return p, nil
+}
+
+// cmdRotate: nixlxc rotate <host>
 func (a *App) cmdRotate(args []string) error {
 	if len(args) > 1 || (len(args) == 1 && strings.HasPrefix(args[0], "-")) {
 		return usageErr("rotate <host>")
 	}
-	cl, err := a.cluster()
-	if err != nil {
-		return err
-	}
-	host := ""
-	if len(args) == 1 {
-		host = args[0]
-	} else {
-		if !isTerminal() {
+	if len(args) == 0 {
+		if !dashboardPossible() {
 			return usageErr("rotate <host>")
 		}
-		if host, err = a.chooseDeployed(cl, "Which container should get its secrets sent again?", nil); err != nil || host == "" {
-			return err
-		}
+		return a.dashboard(tui.TabHosts)
 	}
+	host := args[0]
 	if err := a.repo.ValidateHost(host); err != nil {
 		return err
 	}
-	ts, err := a.repo.HostTemplates(host)
+	if _, err := a.config(); err != nil {
+		return err
+	}
+	p, err := a.b.PlanRotate(context.Background(), host)
 	if err != nil {
 		return err
 	}
-	if len(ts) == 0 {
-		return fmt.Errorf("nothing to rotate: %s has no secret templates", host)
-	}
-	ct, err := cl.findRunning(host)
-	if err != nil {
-		return fmt.Errorf("%v (pct push needs it running)", err)
-	}
-	logf("%s is container %s on %s", host, ct.VMID, ct.Node)
-	var svcs []string
-	for _, t := range ts {
-		svcs = append(svcs, t.Service)
-	}
-	if isTerminal() && len(args) == 0 {
-		if !confirm(fmt.Sprintf("  Fetch the secrets for %s from Proton Pass, send them to %s and restart those services?", strings.Join(svcs, ", "), host)) {
-			logf("cancelled")
-			return nil
-		}
-	}
-
-	p, err := passLogin("viewer")
-	if err != nil {
-		return err
-	}
-	defer p.Close()
-	if err := p.renderHost(a.repo, host); err != nil {
-		return err
-	}
-	if err := requireAdminRendered(p, host); err != nil {
-		return err
-	}
-	if err := a.pushSecrets(cl, p, host, ct.VMID); err != nil {
-		return err
-	}
-	for _, svc := range p.rendered[host] {
-		for _, unit := range unitsForService(svc) {
-			logf("restarting %s", unit)
-			if err := cl.ctExec(ct.VMID, shjoin("systemctl", "restart", unit), cmdOpts{}); err != nil {
-				return fmt.Errorf("restart of %s failed (journalctl -u %s in the container)", unit, unit)
-			}
-		}
-	}
-	if err := installAdminSSH(cl, ct.VMID); err != nil {
-		return fmt.Errorf("the admin SSH key is not installed on %s (journalctl -u %s in the container). SSH logins will be refused until it is", host, adminSSHSvc)
-	}
-	logf("done: rotated %s on %s (container %s)", strings.Join(p.rendered[host], " "), host, ct.VMID)
-	return nil
+	return a.runPlan(p, false)
 }
 
 // cmdStatus: every deployable host's container across the cluster.
@@ -95,47 +126,26 @@ func (a *App) cmdStatus(args []string) error {
 	if len(args) > 0 {
 		return usageErr("status")
 	}
-	cl, err := a.cluster()
+	cfg, err := a.config()
 	if err != nil {
 		return err
 	}
-	if err := cl.refresh(); err != nil {
+	snap, err := a.b.Cluster(context.Background())
+	var ae *state.APIError
+	if errors.As(err, &ae) {
+		// The API is configured and failed. There is no fallback to SSH;
+		// say what is wrong, and how to get a working token.
+		fmt.Fprintf(os.Stderr, "\n%s\n", wrap("The cluster view is read through the Proxmox API (an API token is set in the settings), and that failed. nixlxc does not fall back to SSH for it. To read it over SSH instead, remove the PVE_API_TOKEN_ID and PVE_API_TOKEN_SECRET lines from "+settingsPathForMsg()+".", "  ", 76))
+		if ae.Kind == state.APIUnauthorized || ae.Kind == state.APIForbidden || ae.Kind == state.APIUntrusted {
+			fmt.Fprintf(os.Stderr, "\n  For how to create the token and pin the certificate, run: nixlxc help api\n")
+		}
 		return err
 	}
-	nodes, err := cl.nodes()
 	if err != nil {
 		return err
 	}
-	hosts, err := a.repo.Hosts()
-	if err != nil {
-		return err
-	}
-	fmt.Fprintf(os.Stderr, "\n  Nodes:")
-	for _, n := range nodes {
-		s := "online"
-		if !n.Online {
-			s = "OFFLINE"
-		}
-		e := ""
-		if n.Name == cl.entryNode {
-			e = ", entry"
-		}
-		fmt.Fprintf(os.Stderr, "  %s (%s%s)", n.Name, s, e)
-	}
-	fmt.Fprintf(os.Stderr, "\n\n    %-12s %-10s %-10s %s\n", "Host", "Container", "Node", "State")
-	for _, h := range hosts {
-		ct, ok, err := cl.find(h)
-		switch {
-		case err != nil:
-			fmt.Fprintf(os.Stderr, "    %-12s %s\n", h, err)
-		case !ok:
-			fmt.Fprintf(os.Stderr, "    %-12s %-10s %-10s %s\n", h, "-", "-", "not deployed")
-		default:
-			fmt.Fprintf(os.Stderr, "    %-12s %-10s %-10s %s\n", h, ct.VMID, ct.Node, ct.Status)
-		}
-	}
-	fmt.Fprintln(os.Stderr)
-	if cfg, err := a.config(); err == nil && len(cfg.NASPaths) > 0 {
+	printCluster(os.Stderr, snap)
+	if len(cfg.NASPaths) > 0 {
 		if apps, err := a.repo.NASApps(); err == nil {
 			warnUnusedNASPaths(cfg, apps)
 		}
@@ -145,94 +155,8 @@ func (a *App) cmdStatus(args []string) error {
 
 // --- NAS ----------------------------------------------------------------------
 
-// nasPayload: the bash script run on each node (port of setup-nas.sh's
-// node_payload). Values are validated by the caller and quoted with shq.
-func nasPayload(check bool, cfg *Config, apps []string) string {
-	// apps and whats are parallel arrays: whats[i] is the NFS source of
-	// apps[i] (its override, or <base>/<app>). Every element is quoted.
-	q := make([]string, len(apps))
-	w := make([]string, len(apps))
-	for i, a := range apps {
-		q[i] = shq(a)
-		p, _ := cfg.NASExport(a)
-		w[i] = shq(cfg.NASServer + ":" + p)
-	}
-	chk := "0"
-	if check {
-		chk = "1"
-	}
-	head := fmt.Sprintf("set -euo pipefail\ncheck=%s\nroot=%s\nmarker=%s\nopts=%s\napps=(%s)\nwhats=(%s)\n",
-		chk, shq(nasRoot), shq(nasMarker), shq(cfg.NFSOptions), strings.Join(q, " "), strings.Join(w, " "))
-	return head + `units=()
-changed=()
-if [[ $check == 0 ]]; then
-  command -v mount.nfs >/dev/null || { echo "  mount.nfs missing on $(hostname -s): apt install nfs-common" >&2; exit 1; }
-  install -d -m 0755 "$root"
-  for i in "${!apps[@]}"; do
-    app=${apps[$i]}
-    what=${whats[$i]}
-    where="$root/$app"
-    unit=$(systemd-escape -p --suffix=mount "$where")
-    install -d -m 0755 "$where"
-    cat >"/etc/systemd/system/$unit.new" <<UNIT
-# Managed by nixos-configs (nixlxc nas). Re-run it instead of editing.
-[Unit]
-Description=NAS dataset $app
-Wants=network-online.target
-After=network-online.target
-# Mount before Proxmox starts guests at boot. Ordering only: if the NAS is
-# down, guests still start and the app refuses to run (marker missing).
-Before=pve-guests.service
-
-[Mount]
-What=$what
-Where=$where
-Type=nfs
-Options=$opts,_netdev
-TimeoutSec=30
-
-[Install]
-WantedBy=remote-fs.target
-UNIT
-    # Remember which units changed (e.g. a new NAS address), so a mount that is
-    # already up gets remounted with the new settings. A plain start won't.
-    if cmp -s "/etc/systemd/system/$unit.new" "/etc/systemd/system/$unit"; then
-      rm -f "/etc/systemd/system/$unit.new"
-    else
-      mv -f "/etc/systemd/system/$unit.new" "/etc/systemd/system/$unit"
-      changed+=("$unit")
-    fi
-    units+=("$unit")
-  done
-  systemctl daemon-reload
-  for unit in "${units[@]}"; do
-    systemctl enable "$unit" >/dev/null 2>&1 || true
-    if [[ " ${changed[*]-} " == *" $unit "* ]] && systemctl is-active --quiet "$unit"; then
-      # Unmount + mount with the new unit. Fails (and says so) if a running
-      # container holds it: stop that container first, then re-run.
-      systemctl restart "$unit" 2>/dev/null \
-        || echo "    $unit: changed but still in use with the OLD settings. Stop the container using it, then re-run" >&2
-    else
-      systemctl start "$unit" 2>/dev/null || true
-    fi
-  done
-fi
-for i in "${!apps[@]}"; do
-  app=${apps[$i]}
-  where="$root/$app"
-  if mountpoint -q "$where"; then
-    if [[ -e "$where/$marker" ]]; then s="mounted, marker OK"
-    # The marker path on the NAS itself (the export path), not the node's.
-    else s="mounted, NO MARKER: on the NAS run: touch ${whats[$i]#*:}/$marker (already there? check the share's Mapall)"; fi
-  else
-    s="NOT MOUNTED (journalctl -u $(systemd-escape -p --suffix=mount "$where"))"
-  fi
-  printf '    %-14s %s\n' "$app" "$s"
-done
-`
-}
-
-// cmdNAS: nixlxc nas [--check]: mount every NAS dataset on every online node.
+// cmdNAS: nixlxc nas [--check]: show, or install, mount and mark every NAS
+// dataset on every online node.
 func (a *App) cmdNAS(args []string) error {
 	check := false
 	switch {
@@ -254,72 +178,33 @@ func (a *App) cmdNAS(args []string) error {
 		return err
 	}
 	if !cfg.hasNAS() {
-		if !isTerminal() {
-			return fmt.Errorf("NAS_SERVER / NAS_EXPORT_BASE are not set (run nixlxc setup)")
-		}
-		logf("the NAS address isn't set yet, so let's add it to your settings")
-		if err := a.cmdSetup(nil); err != nil {
-			return err
-		}
-		if cfg, err = a.config(); err != nil || !cfg.hasNAS() {
-			return fmt.Errorf("NAS_SERVER / NAS_EXPORT_BASE are not set (run nixlxc setup)")
-		}
+		return fmt.Errorf("the NAS address and export base path are not set yet. Set them on the Settings tab of the dashboard (nixlxc setup)")
 	}
-	cl, err := a.cluster()
+	ctx := context.Background()
+	snap, err := a.b.NAS(ctx)
 	if err != nil {
 		return err
 	}
-	nodes, err := cl.nodes()
-	if err != nil {
-		return err
-	}
-	var online, offline []string
-	for _, n := range nodes {
-		if n.Online {
-			online = append(online, n.Name)
-		} else {
-			offline = append(offline, n.Name)
-		}
-	}
-	if len(online) == 0 {
-		return fmt.Errorf("no online nodes found")
-	}
-	mode := ""
-	if check {
-		mode = "  (check only)"
-	}
-	logf("NAS datasets (NFS options %s):", cfg.NFSOptions)
-	for _, app := range apps {
-		p, custom := cfg.NASExport(app)
-		kind := "default"
-		if custom {
-			kind = "custom"
-		}
-		logf("    %-12s %s:%s  (%s)", app, cfg.NASServer, p, kind)
-	}
+	printNAS(os.Stderr, snap)
 	warnUnusedNASPaths(cfg, apps)
-	logf("nodes: %s%s", strings.Join(online, " "), mode)
-	if !check && isTerminal() && len(args) == 0 {
-		fmt.Fprintf(os.Stderr, "\n  This writes one systemd mount unit per dataset to /etc/systemd/system on\n  every online node, then enables and starts it. It's safe to run again.\n\n")
-		if !confirm("  Install and mount on " + strings.Join(online, ", ") + "?") {
-			logf("cancelled")
-			return nil
-		}
+	if check {
+		return nil
 	}
-	payload := nasPayload(check, cfg, apps)
-	for _, n := range online {
-		fmt.Fprintf(os.Stderr, "  %s:\n", n)
-		if err := cl.run(n, "bash -s", cmdOpts{stdin: strings.NewReader(payload), stdout: os.Stderr}); err != nil {
-			warnf("%s failed (see above): %v", n, err)
-		}
+	p, w, err := planNAS(snap, nil)
+	if err != nil {
+		return err
 	}
-	for _, n := range offline {
-		warnf("%s is offline. Re-run this when it's back", n)
+	if len(p.Blockers) == 0 && len(p.Steps) > 0 {
+		p.Run = a.b.runner(func(ctx context.Context) error { return a.b.runNAS(ctx, w) })
 	}
-	return nil
+	if p.Run == nil && len(p.Blockers) == 0 {
+		logf("%s", p.Summary)
+		return nil
+	}
+	return a.runPlan(p, isTerminal())
 }
 
-// --- setup ----------------------------------------------------------------------
+// --- settings helpers ---------------------------------------------------------
 
 // hostFromURL: the host of a pasted web address ("https://nas.lan:8443/ui"
 // gives "nas.lan"). nixlxc only speaks SSH and NFS, so the scheme, port and
@@ -347,139 +232,6 @@ func hostFromURL(v string) (host string, ok bool) {
 	return v, true
 }
 
-func askValue(label, help, current string, valid func(string) bool, optional bool) (string, error) {
-	fmt.Fprintf(os.Stderr, "\n  %s\n%s", label, help)
-	for {
-		prompt := "  Value: "
-		if current != "" {
-			prompt = "  Value (press Enter to keep " + current + "): "
-		} else if optional {
-			prompt = "  Value (press Enter to skip): "
-		}
-		v, err := readLine(prompt)
-		if err != nil {
-			return "", err
-		}
-		if h, ok := hostFromURL(v); ok {
-			fmt.Fprintf(os.Stderr, "  That's a web address. Only the host is needed here, so using: %s\n", h)
-			v = h
-		}
-		if v == "" {
-			v = current
-		}
-		if v == "" && optional {
-			return "", nil
-		}
-		if v != "" && valid(v) {
-			return v, nil
-		}
-		fmt.Fprintln(os.Stderr, "  That doesn't look like a valid value. Please try again.")
-	}
-}
-
-// cmdSetup walks through the local settings file.
-func (a *App) cmdSetup(args []string) error {
-	if len(args) > 0 {
-		return usageErr("setup")
-	}
-	if !isTerminal() {
-		return fmt.Errorf("setup needs an interactive terminal")
-	}
-	p, err := configPath()
-	if err != nil {
-		return err
-	}
-	cur, err := loadConfig()
-	if err != nil {
-		return err
-	}
-	if cur == nil {
-		cur = &Config{NFSOptions: defaultNFSOptions}
-	}
-	fmt.Fprintf(os.Stderr, `
-  Let's go through your settings. They're stored only on this machine, in
-    %s
-  and are never part of the repo.
-`, p)
-	c := cur.clone()
-	c.PVEHost, err = askValue("Proxmox entry node",
-		"    This is the node nixlxc connects to, as root over SSH. Give its host name\n"+
-			"    or address (a Host alias from ~/.ssh/config works too). The other nodes\n"+
-			"    are reached through it, by their cluster node names.\n"+
-			"    You don't need an SSH key: without one, ssh asks for the root password.\n",
-		cur.PVEHost, validSSHTarget, false)
-	if err != nil {
-		return err
-	}
-	c.NASServer, err = askValue("NAS address (optional, only needed for apps that store data on the NAS)",
-		"    Use the NAS's LAN address or local DNS name, without http:// or https://.\n"+
-			"    It's used for NFS mounts only. Don't use its tailnet name: Headscale runs\n"+
-			"    in this cluster, so storage would then depend on it being up.\n",
-		cur.NASServer, validNASServer, true)
-	if err != nil {
-		return err
-	}
-	if c.NASServer != "" {
-		c.NASExportBase, err = askValue("NAS export base path",
-			"    This is the NFS path of the parent dataset, which holds one child dataset\n"+
-				"    per app. For example /mnt/<pool>/data, so that an app is mounted from\n"+
-				"    /mnt/<pool>/data/<app>. An app whose data lives elsewhere can get its\n"+
-				"    own path in the next step.\n",
-			cur.NASExportBase, validNASExport, false)
-		if err != nil {
-			return err
-		}
-		c.NFSOptions, err = askValue("NFS mount options",
-			"    These apply to every NAS mount. The default is fine unless you know you\n"+
-				"    need something else.\n",
-			cur.NFSOptions, validNFSOptions, false)
-		if err != nil {
-			return err
-		}
-		if err := a.setupNASPaths(c); err != nil {
-			return err
-		}
-	} else {
-		c.NASExportBase = ""
-	}
-	fmt.Fprintf(os.Stderr, "\n  This is what will be saved:\n\n%s\n\n", indent(string(c.render()), "    "))
-	if !confirm("  Save these settings?") {
-		logf("nothing was saved")
-		return nil
-	}
-	path, err := saveConfig(c)
-	if err != nil {
-		return err
-	}
-	logf("saved %s", path)
-	a.cfg, a.cl = c, nil
-	if confirm("  Test the SSH connection to the cluster now?") {
-		cl, err := a.cluster()
-		if err != nil {
-			return err
-		}
-		nodes, err := cl.nodes()
-		if err != nil {
-			return err
-		}
-		var names []string
-		for _, n := range nodes {
-			names = append(names, n.Name)
-		}
-		logf("connected to %s; cluster nodes: %s", cl.entryNode, strings.Join(names, " "))
-		for _, n := range nodes {
-			if n.Online && n.Name != cl.entryNode {
-				if err := cl.ensureMaster(n.Name); err != nil {
-					warnf("%v", err)
-				} else {
-					logf("%s reachable through %s", n.Name, cl.entryNode)
-				}
-			}
-		}
-	}
-	return nil
-}
-
 func indent(s, pre string) string {
 	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
 	for i, l := range lines {
@@ -495,64 +247,163 @@ func warnUnusedNASPaths(cfg *Config, apps []string) {
 	}
 }
 
-// setupNASPaths: every NAS app from the repo with its export path; the user
-// picks apps to give a custom path, or to reset to <base>/<app>.
-func (a *App) setupNASPaths(c *Config) error {
-	apps, err := a.repo.NASApps()
-	if err != nil || len(apps) == 0 {
-		return err
+// --- update -------------------------------------------------------------------
+
+// PlanUpdate brings a running container up to date with the repo: it adds
+// the mount points container.conf has and the container lacks (which takes a
+// restart), and switches it to the host's current configuration. Size,
+// network and secrets are left alone.
+func (b *backend) PlanUpdate(ctx context.Context, host string) (state.Plan, error) {
+	p := state.Plan{Title: "Update " + host,
+		Summary: "Switches the container to the configuration in this repo and adds missing mount points. The container keeps running; only services that changed are restarted. Its data and secrets stay as they are. Safe to repeat."}
+	if err := b.repo.ValidateHost(host); err != nil {
+		return p, err
 	}
-	fmt.Fprintf(os.Stderr, "\n  NAS export paths\n"+
-		"    By default each app's data is the NFS export %s/<app>. If an app's\n"+
-		"    data lives somewhere else on the NAS, give it its own path here.\n", c.NASExportBase)
-	for {
-		items := make([]item, len(apps))
-		for i, app := range apps {
-			p, custom := c.NASExport(app)
-			kind := "default"
-			if custom {
-				kind = "custom"
+	conf, err := b.repo.LoadConf(host)
+	if err != nil {
+		return p, err
+	}
+	cfg, _, err := b.config()
+	if err != nil {
+		return p, err
+	}
+	cl, err := b.cluster(ctx)
+	if err != nil {
+		return p, err
+	}
+	ct, blocker, err := runningCT(ctx, cl, host)
+	if err != nil {
+		return p, err
+	}
+	if blocker != "" {
+		p.Blockers = append(p.Blockers, blocker)
+		return p, nil
+	}
+	store, err := findBackupStore(ctx, cl, ct.Node)
+	if err != nil {
+		return p, err
+	}
+	if store != nil {
+		p.Steps = append(p.Steps, state.PlanStep{Target: host, Action: "Back up the container",
+			Detail: fmt.Sprintf("To %s on %s (%d GB free), without stopping it. The NAS folders are not in it. The newest %d of these are kept; restore one in Proxmox under Backup.", store.name, ct.Node, store.free/1e9, backupsKept)})
+	} else {
+		p.Warnings = append(p.Warnings, "No storage on "+ct.Node+" takes backups, so none is made first. To get one, allow the content type Backup on a storage in Proxmox (Datacenter, Storage).")
+	}
+	out, err := cl.ctConfigJSON(ctx, ct.Node, ct.VMID)
+	if err != nil {
+		return p, err
+	}
+	have, err := parseCTMountPoints(out)
+	if err != nil {
+		return p, err
+	}
+	var set []string
+	for i, k := range []string{"MP0", "MP1", "MP2", "MP3"} {
+		if conf[k] == "" {
+			continue
+		}
+		src, _, _ := strings.Cut(conf[k], ",")
+		mp := fmt.Sprintf("mp%d", i)
+		switch cur, taken := have[mp]; {
+		case cur == src:
+			continue
+		case taken:
+			p.Blockers = append(p.Blockers, fmt.Sprintf("Container %s already uses %s for %s, but the repo wants %s there. Sort that out in Proxmox first.", ct.VMID, mp, cur, src))
+			continue
+		}
+		set = append(set, "--"+mp, conf[k])
+		p.Steps = append(p.Steps, state.PlanStep{Target: host, Action: "Add the mount " + src, Detail: "To container " + ct.VMID + " on " + ct.Node + ", as " + mp + "."})
+	}
+	nas, err := nasPreflight(ctx, cl, cfg, ct.Node, host, conf)
+	if err != nil {
+		return p, err
+	}
+	p.Blockers = append(p.Blockers, nas...)
+	if len(set) > 0 {
+		p.Steps = append(p.Steps, state.PlanStep{Target: host, Action: "Restart the container", Detail: "A new mount only appears after a restart. Its services are down for a moment."})
+	}
+	src, err := decideRebuildSource(ctx, b.repo, []string{host})
+	if err != nil {
+		return p, err
+	}
+	if w := unpushedWarning(src); w != "" {
+		p.Warnings = append(p.Warnings, w)
+	}
+	p.Steps = append(p.Steps, rebuildSteps(host, src)...)
+	if len(p.Blockers) > 0 {
+		return p, nil
+	}
+	p.Run = b.runner(func(ctx context.Context) error {
+		if store != nil {
+			stepf("Backing up %s", host)
+			if err := backupCT(cl, store, ct.Node, ct.VMID); err != nil {
+				if errors.Is(err, errCancelled) {
+					return err
+				}
+				return fmt.Errorf("%s: the backup failed (%w), so nothing was changed. See the output above", host, err)
 			}
-			items[i] = item{label: app, detail: fmt.Sprintf("%s  (%s)", p, kind)}
 		}
-		for _, k := range c.unusedNASPaths(apps) {
-			items = append(items, item{label: k, detail: "not used by any host (ignored)", disabled: true})
-		}
-		i, err := pickOne("Change which app's path?", items, "App (Enter = done)")
-		if err != nil {
-			return err
-		}
-		if i < 0 {
-			return nil
-		}
-		app := apps[i]
-		if _, custom := c.NASExport(app); custom {
-			j, err := pickOne(app+" has a custom path", []item{
-				{label: "Change it", detail: "enter a different export path"},
-				{label: "Reset to default", detail: c.NASExportBase + "/" + app},
-			}, "Choose")
-			if err != nil {
+		if len(set) > 0 {
+			stepf("Adding the mounts and restarting %s", host)
+			if err := cl.run(ct.Node, shjoin(append([]string{"pct", "set", ct.VMID}, set...)...), cmdOpts{}); err != nil {
+				return fmt.Errorf("%s: adding the mounts failed: %w", host, err)
+			}
+			if err := cl.run(ct.Node, shjoin("pct", "reboot", ct.VMID), cmdOpts{}); err != nil {
+				return fmt.Errorf("%s: the mounts are added, but the restart failed: %w. Restart container %s in Proxmox, then update again", host, err, ct.VMID)
+			}
+			if err := waitRunning(cl, ct.Node, ct.VMID); err != nil {
 				return err
 			}
-			if j < 0 {
-				continue
-			}
-			if j == 1 {
-				c.setNASPath(app, "")
-				continue
+			if err := waitDNS(cl, ct.VMID); err != nil {
+				return err
 			}
 		}
-		cur := c.NASPaths[nasPathKey(app)]
-		p, err := askValue("Export path for "+app,
-			"    The NFS export holding "+app+"'s data, e.g. /mnt/<pool>/media/"+app+".\n"+
-				"    The same share settings apply wherever it lives: Mapall, allowed\n"+
-				"    hosts, and the .nas marker at its root (docs/deploy.md).\n",
-			cur, validNASExport, true)
-		if err != nil {
+		stepf("Switching %s to the new configuration", host)
+		if err := rebuildCT(b.repo, cl, src, host, ct.VMID); err != nil {
+			if errors.Is(err, errCancelled) {
+				return err
+			}
+			return fmt.Errorf("%s: the rebuild failed (%w). See the output above. The container is still running", host, err)
+		}
+		logf("%s is up to date", host)
+		return nil
+	})
+	return p, nil
+}
+
+// rebuildCT copies the checkout in when it is built from there, and switches
+// the container to it.
+func rebuildCT(r *Repo, cl *Cluster, src rebuildSource, host, vmid string) error {
+	if src.mode == "local" {
+		if err := pushCheckout(r, cl, vmid, src.rev); err != nil {
 			return err
 		}
-		if p != "" {
-			c.setNASPath(app, p)
-		}
 	}
+	ref := src.flakeBase + "#" + host
+	logf("%s: nixos-rebuild switch --flake %s (this can take a while)", host, ref)
+	if err := cl.ctExec(vmid, "nixos-rebuild switch --flake "+shq(ref), cmdOpts{stdout: rawOut()}); err != nil {
+		return err
+	}
+	// The new host name only counts after a restart otherwise: until then the
+	// container goes by the base image's name, lxc-template.
+	_ = cl.ctExec(vmid, "hostname -F /etc/hostname", cmdOpts{stderr: io.Discard})
+	return nil
+}
+
+// cmdUpdate: nixlxc update <host>
+func (a *App) cmdUpdate(args []string) error {
+	if len(args) != 1 || strings.HasPrefix(args[0], "-") {
+		return usageErr("update <host>")
+	}
+	if err := a.repo.ValidateHost(args[0]); err != nil {
+		return err
+	}
+	if _, err := a.config(); err != nil {
+		return err
+	}
+	p, err := a.b.PlanUpdate(context.Background(), args[0])
+	if err != nil {
+		return err
+	}
+	return a.runPlan(p, true)
 }

@@ -13,9 +13,12 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
+
+	"github.com/KleinDev0/NixOS/cli/tui"
 )
 
 var placeholders = []string{"none"}
@@ -32,17 +35,57 @@ type itemAudit struct {
 	state   string
 	ids     []string
 	oldID   string
+	share   string            // the share ID of oldID
 	need    []string          // fields missing or empty (field names)
 	current map[string]string // field name -> current value
 	field   map[string]string // field name -> OK / missing / empty / placeholder
 	issues  []string
 	notes   []string
+	// Structured findings for the UI (never values).
+	notHidden   map[string]string // field name -> its stored kind
+	stale       []string
+	metaUnknown bool
+	placeholder map[string]string // field name -> the placeholder
 }
 
 // auditItem: port of audit_service.
 func auditItem(p *PassSession, t *Template) (*itemAudit, error) {
-	a := &itemAudit{t: t, state: stOK, current: map[string]string{}, field: map[string]string{}}
-	ids, err := p.itemIDs(t.Vault, t.Item)
+	list, err := p.listItems(t.Vault)
+	if err != nil {
+		return nil, err
+	}
+	return auditListed(p, t, list)
+}
+
+// auditAll audits every template's item, listing each vault only once. each
+// is called before every item and may stop the audit.
+func auditAll(p *PassSession, ts []*Template, each func() error) ([]*itemAudit, error) {
+	lists := map[string][]byte{}
+	var out []*itemAudit
+	for _, t := range ts {
+		if err := each(); err != nil {
+			return nil, err
+		}
+		if lists[t.Vault] == nil {
+			l, err := p.listItems(t.Vault)
+			if err != nil {
+				return nil, err
+			}
+			lists[t.Vault] = l
+		}
+		a, err := auditListed(p, t, lists[t.Vault])
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, nil
+}
+
+// auditListed audits an item, given its vault's item list.
+func auditListed(p *PassSession, t *Template, list []byte) (*itemAudit, error) {
+	a := &itemAudit{t: t, state: stOK, current: map[string]string{}, field: map[string]string{}, notHidden: map[string]string{}, placeholder: map[string]string{}}
+	ids, err := parseItemIDs(list, t.Item)
 	if err != nil {
 		return nil, err
 	}
@@ -63,8 +106,22 @@ func auditItem(p *PassSession, t *Template) (*itemAudit, error) {
 		return a, nil
 	}
 	a.oldID = ids[0]
+	a.share = shareIDFromItems(list, a.oldID)
+	// The item says which fields it has, so only those are read.
+	meta := p.itemFieldMeta(t.Vault, t.Item)
+	has := map[string]bool{}
+	for _, m := range meta {
+		has[m.name] = true
+	}
+	var names []string
 	for _, f := range t.Fields {
-		v := p.readField(t.Vault, t.Item, f.Name)
+		if len(meta) == 0 || has[f.Name] {
+			names = append(names, f.Name)
+		}
+	}
+	vals := p.readFields(t.Vault, t.Item, names)
+	for _, f := range t.Fields {
+		v := vals[f.Name]
 		if v == "" {
 			a.need = append(a.need, f.Name)
 			a.issues = append(a.issues, f.Name+": missing or empty")
@@ -76,12 +133,13 @@ func auditItem(p *PassSession, t *Template) (*itemAudit, error) {
 		for _, ph := range placeholders {
 			if v == ph {
 				a.field[f.Name] = "placeholder"
+				a.placeholder[f.Name] = ph
 				a.notes = append(a.notes, fmt.Sprintf("%s: placeholder '%s' (fine for a first deploy; set the real value later)", f.Name, ph))
 			}
 		}
 	}
-	meta := p.itemFieldMeta(t.Vault, t.Item)
 	if len(meta) == 0 {
+		a.metaUnknown = true
 		a.notes = append(a.notes, "field types / stale fields: not checked (item view JSON not understood)")
 	} else {
 		inTmpl := map[string]bool{}
@@ -90,6 +148,7 @@ func auditItem(p *PassSession, t *Template) (*itemAudit, error) {
 			for _, m := range meta {
 				if m.name == f.Name {
 					if m.kind != "" && m.kind != "hidden" {
+						a.notHidden[f.Name] = printable(m.kind)
 						a.issues = append(a.issues, fmt.Sprintf("%s: stored as '%s', not hidden (value visible in the app). Re-store with update", f.Name, printable(m.kind)))
 					}
 					break
@@ -103,6 +162,7 @@ func auditItem(p *PassSession, t *Template) (*itemAudit, error) {
 			}
 		}
 		if len(stale) > 0 {
+			a.stale = stale
 			a.issues = append(a.issues, "stale fields not in the template: "+strings.Join(stale, " ")+" (update drops them)")
 		}
 	}
@@ -254,39 +314,73 @@ func writeItem(p *PassSession, a *itemAudit, ask map[string]bool) error {
 		logf("%s: cancelled", ref)
 		return nil
 	}
+	return storeItem(p, a, newVals)
+}
+
+// errCreateFailed: Proton Pass didn't take the new item. Nothing was changed.
+var errCreateFailed = errors.New("Proton Pass did not accept the new item, so nothing was changed. Either this login may not write to the vault, or Proton Pass could not be reached")
+
+// storeItem writes the item a describes with exactly these values: a new item
+// first, then the old one (if there is one) is permanently deleted, then
+// every field is read back the way a deploy reads it. A template field
+// without a value is left out, so an item can be filled in one field at a
+// time. Values reach pass-cli only on stdin.
+func storeItem(p *PassSession, a *itemAudit, vals map[string]string) error {
+	t, oldID := a.t, a.oldID
+	ref := t.Ref()
 	var fields []newField
+	var names []string
 	for _, f := range t.Fields {
-		fields = append(fields, newField{Kind: "hidden", Title: f.Name, Value: newVals[f.Name]})
+		if vals[f.Name] != "" {
+			fields = append(fields, newField{Kind: "hidden", Title: f.Name, Value: vals[f.Name]})
+			names = append(names, f.Name)
+		}
+	}
+	if len(fields) == 0 {
+		return fmt.Errorf("%s: there is no value to store, so nothing was changed", ref)
 	}
 	note := "Managed by nixos-configs: " + t.Rel + ". Edit with nixlxc secrets."
-	if err := p.createItem(t.Vault, t.Item, note, fields); err != nil {
-		return fmt.Errorf("%s: create failed (does the token have the editor role on '%s'?). Nothing was changed", ref, t.Vault)
-	}
-	if a.oldID != "" {
-		ids, err := p.itemIDs(t.Vault, t.Item)
-		if err != nil {
+	newID, err := p.createItem(t.Vault, t.Item, note, fields)
+	if err != nil {
+		if errors.Is(err, errCancelled) {
 			return err
 		}
-		newID := ""
-		for _, id := range ids {
-			if id != a.oldID {
-				newID = id
+		return fmt.Errorf("%s: %w", ref, errCreateFailed)
+	}
+	if oldID != "" {
+		if newID == "" { // not printed: look for it
+			list, err := p.listItems(t.Vault)
+			if err != nil {
+				return err
+			}
+			ids, err := parseItemIDs(list, t.Item)
+			if err != nil {
+				return err
+			}
+			for _, id := range ids {
+				if id != oldID {
+					newID = id
+				}
 			}
 		}
-		if newID == "" {
-			return fmt.Errorf("%s: new item not found after create. Old item %s left untouched", ref, a.oldID)
+		if newID == "" || newID == oldID {
+			return fmt.Errorf("%s: new item not found after create. Old item %s left untouched", ref, oldID)
 		}
-		share := p.shareIDFor(t.Vault, a.oldID)
-		if share == "" || p.deleteItem(share, a.oldID) != nil {
+		share := a.share
+		if share == "" {
+			share = p.shareIDFor(t.Vault, oldID)
+		}
+		if share == "" || p.deleteItem(share, oldID) != nil {
 			return fmt.Errorf("%s: new item created, but the old one (ID %s) could not be deleted.\n"+
 				"  Two items now share this title and deploys may pick either one.\n"+
-				"  Delete the OLDER '%s' in Proton Pass now (ID %s)", ref, a.oldID, t.Item, a.oldID)
+				"  Delete the OLDER '%s' in Proton Pass now (ID %s)", ref, oldID, t.Item, oldID)
 		}
 	}
-	// Verify field by field through the same path deploys use.
-	for _, f := range t.Fields {
-		if p.readField(t.Vault, t.Item, f.Name) != newVals[f.Name] {
-			return fmt.Errorf("%s: %s does not read back as written. Check the item in Proton Pass", ref, f.Name)
+	// Verify through the same path deploys use.
+	got := p.readFields(t.Vault, t.Item, names)
+	for _, n := range names {
+		if got[n] != vals[n] {
+			return fmt.Errorf("%s: %s does not read back as written. Check the item in Proton Pass", ref, n)
 		}
 	}
 	logf("%s: saved and verified", ref)
@@ -311,72 +405,28 @@ func targetTemplates(r *Repo, target string) ([]*Template, error) {
 	return r.HostTemplates(target)
 }
 
-// chooseTarget: guided list of every host, common and everything.
-func chooseTarget(r *Repo, title string) (string, error) {
-	hosts, err := r.Hosts()
-	if err != nil {
-		return "", err
-	}
-	var items []item
-	var keys []string
-	items = append(items, item{label: "common", detail: "Shared by every host (your admin SSH key)"})
-	keys = append(keys, commonTarget)
-	for _, h := range hosts {
-		ts, err := r.HostTemplates(h)
-		if err != nil {
-			return "", err
-		}
-		var svcs []string
-		for _, t := range ts {
-			if !strings.HasPrefix(t.Rel, "secrets/"+commonTarget+"/") {
-				svcs = append(svcs, t.Service)
-			}
-		}
-		d := "Only the shared secrets, none of its own"
-		if len(svcs) > 0 {
-			d = "Its own (" + strings.Join(svcs, ", ") + ") plus the shared ones"
-		}
-		items = append(items, item{label: h, detail: d})
-		keys = append(keys, h)
-	}
-	items = append(items, item{label: "everything", detail: "Every secret that any host uses"})
-	keys = append(keys, allTarget)
-	i, err := pickOne(title, items, "go back")
-	if err != nil || i < 0 {
-		return "", err
-	}
-	return keys[i], nil
-}
-
-// cmdSecrets: nixlxc secrets [audit|fix|update] [target] [service...]
+// cmdSecrets: nixlxc secrets audit|fix|update <target> [service...]; with
+// no arguments, the dashboard's Secrets tab.
 func (a *App) cmdSecrets(args []string) error {
-	mode, target := "", ""
-	var services []string
-	if len(args) > 0 {
-		mode, args = args[0], args[1:]
+	const usage = "secrets audit|fix|update <host|common|all> [service...]"
+	if len(args) == 0 {
+		if !dashboardPossible() {
+			return usageErr(usage)
+		}
+		return a.dashboard(tui.TabSecrets)
 	}
+	mode, args := args[0], args[1:]
 	switch mode {
-	case "", "audit", "fix", "update":
+	case "audit", "fix", "update":
 	default:
-		return usageErr("secrets audit|fix|update [host|common|all] [service...]")
+		return usageErr(usage)
 	}
-	if len(args) > 0 {
-		target, services = args[0], args[1:]
+	if len(args) == 0 {
+		return usageErr(usage)
 	}
+	target, services := args[0], args[1:]
 	if len(services) > 0 && mode != "update" {
 		return usageErr("services can only be named with: secrets update <target> <service...>")
-	}
-	guided := false
-	if target == "" {
-		if !isTerminal() {
-			return usageErr("secrets audit|fix|update <host|common|all>")
-		}
-		guided = true
-		t, err := chooseTarget(a.repo, "Which secrets would you like to work on?")
-		if err != nil || t == "" {
-			return err
-		}
-		target = t
 	}
 	ts, err := targetTemplates(a.repo, target)
 	if err != nil {
@@ -401,36 +451,23 @@ func (a *App) cmdSecrets(args []string) error {
 		logf("%s has no stored secrets (Tailscale keys are minted at join time)", target)
 		return nil
 	}
-	if mode == "" {
-		i, err := pickOne("What would you like to do with them?", []item{
-			{label: "Check only", detail: "Changes nothing. Needs a token with the viewer role"},
-			{label: "Check and fix", detail: "Then fill in or change values. Needs a token with the editor role"},
-		}, "go back")
-		if err != nil || i < 0 {
-			return err
-		}
-		mode = map[int]string{0: "audit", 1: "edit"}[i]
-	}
-
 	role := "viewer"
 	if mode != "audit" {
 		role = "editor"
 	}
-	p, err := passLogin(role)
+	p, _, err := passLogin(role)
 	if err != nil {
 		return err
 	}
 	defer p.Close()
 
 	logf("checking the secrets for %s", target)
-	var audits []*itemAudit
+	audits, err := auditAll(p, ts, func() error { return nil })
+	if err != nil {
+		return err
+	}
 	problems := false
-	for _, t := range ts {
-		au, err := auditItem(p, t)
-		if err != nil {
-			return err
-		}
-		audits = append(audits, au)
+	for _, au := range audits {
 		if au.state != stOK {
 			problems = true
 		}
@@ -441,9 +478,6 @@ func (a *App) cmdSecrets(args []string) error {
 	case "audit":
 		if problems {
 			logf("some items need attention (see above). Nothing was changed. To fill in what's missing, run: nixlxc secrets fix %s  (or use update to re-enter values)", target)
-			if guided {
-				return nil
-			}
 			return exitCode(1)
 		}
 		logf("all items OK. Nothing was changed.")
@@ -463,20 +497,7 @@ func (a *App) cmdSecrets(args []string) error {
 		logf("done. Push to running containers with: nixlxc rotate <host>")
 		return nil
 	}
-	// guided edit
-	for {
-		i, err := pickOne("What would you like to do next?", []item{
-			{label: "Fill in what's missing", detail: "You're only asked for fields that are missing or empty", disabled: !problems},
-			{label: "Change fields you choose", detail: "Pick them from a list. Any others keep their value"},
-		}, "go back")
-		if err != nil || i < 0 {
-			return err
-		}
-		if i == 0 {
-			return fixAll(p, audits, target)
-		}
-		return updateChosen(p, audits, target)
-	}
+	return nil
 }
 
 func fixAll(p *PassSession, audits []*itemAudit, target string) error {
@@ -497,52 +518,6 @@ func fixAll(p *PassSession, audits []*itemAudit, target string) error {
 			ask[f] = true
 		}
 		if err := writeItem(p, au, ask); err != nil {
-			return err
-		}
-	}
-	logf("done. Push to running containers with: nixlxc rotate <host>")
-	return nil
-}
-
-// updateChosen: the user picks fields from a list; only those are asked.
-func updateChosen(p *PassSession, audits []*itemAudit, target string) error {
-	type ref struct {
-		a *itemAudit
-		f string
-	}
-	var items []item
-	var refs []ref
-	for _, au := range audits {
-		for _, f := range au.t.Fields {
-			d := au.field[f.Name]
-			if f.What != "" {
-				d += "  " + f.What
-			}
-			items = append(items, item{label: au.t.Item + " / " + f.Name, detail: d, disabled: au.state == stDuplicate})
-			refs = append(refs, ref{au, f.Name})
-		}
-	}
-	sel, err := pickMany("Which fields would you like to change?", items)
-	if err != nil || len(sel) == 0 {
-		return err
-	}
-	byAudit := map[*itemAudit]map[string]bool{}
-	var order []*itemAudit
-	for _, i := range sel {
-		r := refs[i]
-		if byAudit[r.a] == nil {
-			byAudit[r.a] = map[string]bool{}
-			order = append(order, r.a)
-		}
-		byAudit[r.a][r.f] = true
-	}
-	for _, au := range order {
-		// Fields without a current value (or a missing item) must be entered
-		// too, or the new item would get empty values.
-		for _, f := range au.need {
-			byAudit[au][f] = true
-		}
-		if err := writeItem(p, au, byAudit[au]); err != nil {
 			return err
 		}
 	}

@@ -11,10 +11,10 @@ result into the container. See [docs/deploy.md](docs/deploy.md).
 
 ## Proton Pass items to create
 
-Easiest: run `nixlxc` and choose **Secrets**. It reads the item and field names
-from the templates, shows every expected field with its status (OK, MISSING,
-missing or empty, placeholder), and with an editor token fills in what's missing
-or the fields you pick, each at a hidden prompt. See [docs/deploy.md](docs/deploy.md).
+Easiest: run `nixlxc` and open the **Secrets** tab. It reads the item and field names
+from the templates, shows every expected field with its state (present, missing,
+placeholder, not hidden), and lets you fill in or change them one at a time, typed
+hidden and saved right away. See [docs/deploy.md](docs/deploy.md).
 
 Vault: **`PassCLI`**. One item per host and service, named `<hostname>-<service>`.
 Each value is a **custom field named exactly like the variable** (same case: the
@@ -22,7 +22,7 @@ pass-cli docs contradict themselves on whether field names are case-sensitive).
 
 **What each value is and where to get it** is written above its line in the
 template (`# What:` / `# Get it:`), and nixlxc shows it right before asking for
-the value. `# gen: base64-32` marks values it can generate for you (`:gen`).
+the value. `# gen: base64-32` marks values it can generate for you (`ctrl+g` in the dashboard, `:gen` in line mode).
 
 | Host | Service | Variable | Reference | Template |
 |---|---|---|---|---|
@@ -41,7 +41,7 @@ and Newt reads `PANGOLIN_ENDPOINT`. Nix holds only `.invalid` placeholders, and
 Headscale refuses to start until the real values are present.
 
 **Shared items** (`secrets/common/`) are rendered for every host. Right now that's
-only `admin-ssh`, your SSH public key. Audit or fill it with **Secrets** > *common*
+only `admin-ssh`, your SSH public key. Check or fill it on the **Secrets** tab
 (`nixlxc secrets audit common`).
 Headscale and Immich themselves need no secrets: Headscale generates its own keys in
 `/var/lib/headscale`, and Immich talks to its local PostgreSQL over a Unix socket.
@@ -49,11 +49,12 @@ Headscale and Immich themselves need no secrets: Headscale generates its own key
 ## Tailscale pre-auth keys: deliberately not stored
 
 Headscale pre-auth keys are single-use and short-lived, so a stored key would
-have expired by the next deploy. Instead, `nixlxc deploy` (after the rebuild) and
-`nixlxc join` mint one on the `headscale` container at the moment of joining:
+have expired by the next deploy. Instead, `nixlxc deploy` (before it creates the
+container) and `nixlxc join` mint one on the `headscale` container, or ask you for one
+if your Headscale URL leads to another server:
 
 ```sh
-headscale preauthkeys create --tags tag:services --expiration 10m
+headscale preauthkeys create --tags tag:services --expiration 2h    # 10m for nixlxc join
 ```
 
 The key is pushed to `/var/lib/secrets/tailscale-authkey`, used once, and the file is

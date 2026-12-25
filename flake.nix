@@ -26,7 +26,7 @@
       pkgs = nixpkgs.legacyPackages.x86_64-linux;
       inherit (nixpkgs) lib;
 
-      # nixlxc: the guided deploy CLI (cli/). Its tests also parse every
+      # nixlxc: the deploy dashboard and its commands (cli/). Its tests also parse every
       # hosts/*/container.conf and secrets/**/*.env.tmpl, so `nix flake check`
       # catches a broken one.
       nixlxc = pkgs.buildGoModule {
@@ -41,8 +41,12 @@
           ];
         };
         modRoot = "cli";
-        subPackages = [ "." ];
-        vendorHash = "sha256-xnRByzFgqxK0E1wbX5pcNlTSfCf2sjD2mPOaWjsXY5A=";
+        # "." is the program; "tui" is listed so its tests run in the check too.
+        subPackages = [
+          "."
+          "tui"
+        ];
+        vendorHash = "sha256-/sICe0qQET7K9beHuGZWZ+ddaBgsy5T4r+qnMyNym7I=";
         env.CGO_ENABLED = 0;
         ldflags = [
           "-s"
@@ -52,7 +56,7 @@
           mv $out/bin/cli $out/bin/nixlxc
         '';
         meta = {
-          description = "Guided deploys of this repo's NixOS LXC containers to Proxmox";
+          description = "Dashboard and deploys for this repo's NixOS LXC containers on Proxmox";
           mainProgram = "nixlxc";
         };
       };
@@ -102,7 +106,7 @@
         nixlxc = {
           type = "app";
           program = lib.getExe self.packages.x86_64-linux.nixlxc;
-          meta.description = "Guided deploys of this repo's NixOS LXC containers to Proxmox";
+          meta.description = "Dashboard and deploys for this repo's NixOS LXC containers on Proxmox";
         };
         default = nixlxc;
       };
@@ -121,7 +125,7 @@
           pkgs.gotools
         ];
         shellHook = ''
-          echo "nixlxc is ready: run 'nixlxc' for the guided menu, 'nixlxc help' for commands."
+          echo "nixlxc is ready: run 'nixlxc' for the dashboard, 'nixlxc help' for commands."
         '';
       };
 

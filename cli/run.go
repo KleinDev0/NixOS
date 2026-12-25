@@ -5,6 +5,7 @@ package main
 // place child processes are started.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -15,10 +16,13 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"golang.org/x/term"
+
+	"github.com/KleinDev0/NixOS/cli/state"
 )
 
 type cleanupFunc struct {
@@ -157,6 +161,12 @@ func runCleanups() {
 
 // setupRuntime saves the terminal state (restored on exit, so an interrupted
 // hidden prompt never leaves echo off) and installs the signal handlers.
+//
+// While the dashboard holds the terminal (raw mode, alternate screen, mouse
+// and keyboard modes), nothing may be written to it and the saved state is
+// not enough to give it back: the handler first asks the dashboard to stop,
+// which restores the terminal completely, and only then cleans up, says what
+// happened and exits.
 func setupRuntime() {
 	syscall.Umask(0o077)
 	fd := int(os.Stdin.Fd())
@@ -169,22 +179,64 @@ func setupRuntime() {
 	signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	go func() {
 		sig := <-ch
-		fmt.Fprintf(os.Stderr, "\n==> interrupted (%v), cleaning up\n", sig)
-		runCleanups()
-		code := 130
+		for sig == syscall.SIGINT && terminalLent.Load() {
+			sig = <-ch
+		}
+		sigCaught.Store(true)
+		code, name := 130, "an interrupt (Ctrl-C)"
 		switch sig {
 		case syscall.SIGTERM:
-			code = 143
+			code, name = 143, "a request to terminate (SIGTERM)"
 		case syscall.SIGHUP:
-			code = 129
+			code, name = 129, "a hangup (SIGHUP): its terminal went away"
 		}
+		uiHook.mu.Lock()
+		stop, done := uiHook.stop, uiHook.done
+		uiHook.mu.Unlock()
+		if stop != nil {
+			stop()
+			select {
+			case <-done:
+			case <-time.After(15 * time.Second):
+			}
+			fmt.Fprintf(os.Stderr, "nixlxc stopped because it received %s. It is closing its connections and removing its temporary files.\n", name)
+		} else {
+			fmt.Fprintf(os.Stderr, "\n==> interrupted (%v), cleaning up\n", sig)
+		}
+		runCleanups()
 		os.Exit(code)
 	}()
 }
 
+// terminalLent: pass-cli's login has the terminal. Ctrl-C reaches the whole
+// foreground group; it is meant for the login, so nixlxc ignores it.
+var terminalLent atomic.Bool
+
+// sigCaught: a signal is being handled; the handler exits the process.
+var sigCaught atomic.Bool
+
+func signalled() bool { return sigCaught.Load() }
+
+// uiHook: how the signal handler stops a running dashboard (stop) and learns
+// that it has given the terminal back (done is closed).
+var uiHook struct {
+	mu   sync.Mutex
+	stop func()
+	done chan struct{}
+}
+
+func setUIHook(stop func(), done chan struct{}) {
+	uiHook.mu.Lock()
+	uiHook.stop, uiHook.done = stop, done
+	uiHook.mu.Unlock()
+}
+
 // cmdOpts: how to run a child. Nil writers mean: stdout discarded, stderr to
-// the user's terminal. env nil means the scrubbed parent environment.
+// the current output (the terminal in line mode, the running plan's Output
+// under a full-screen UI, nowhere otherwise). env nil means the scrubbed
+// parent environment. ctx nil means the running operation's context, if any.
 type cmdOpts struct {
+	ctx    context.Context
 	stdin  io.Reader
 	stdout io.Writer
 	stderr io.Writer
@@ -215,7 +267,19 @@ func runCmd(name string, args []string, o cmdOpts) error {
 	if exiting && !o.atExit {
 		select {} // the signal handler is about to exit the process
 	}
-	c := exec.Command(name, args...)
+	ctx := o.ctx
+	if ctx == nil && !o.atExit {
+		ctx = opCtx()
+	}
+	var c *exec.Cmd
+	if ctx != nil {
+		if ctx.Err() != nil {
+			return state.ErrCancelled
+		}
+		c = exec.CommandContext(ctx, name, args...)
+	} else {
+		c = exec.Command(name, args...)
+	}
 	c.Stdin = o.stdin
 	// A nil writer gives the child /dev/null itself, not a pipe: a child
 	// that daemonizes (ssh -f for the control master) must not hold a pipe
@@ -223,12 +287,29 @@ func runCmd(name string, args []string, o cmdOpts) error {
 	if o.stdout != io.Discard {
 		c.Stdout = o.stdout
 	}
-	switch o.stderr {
-	case nil:
-		c.Stderr = os.Stderr
-	case io.Discard:
-	default:
-		c.Stderr = o.stderr
+	stderr := o.stderr
+	if stderr == nil {
+		stderr = rawOut()
+	}
+	if stderr != io.Discard {
+		c.Stderr = stderr
+	}
+	// Under a full-screen UI, children get no controlling terminal: nothing
+	// can open /dev/tty to prompt or draw over the screen.
+	if uiOwnsTerminal() {
+		c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		if ctx != nil {
+			// Cancelling stops the child's whole process group (it leads
+			// its own session), not just the child: ssh's ProxyCommand and
+			// anything it started would otherwise keep running, and keep
+			// writing to the running plan's output, until WaitDelay.
+			c.Cancel = func() error {
+				if err := syscall.Kill(-c.Process.Pid, syscall.SIGTERM); err != nil {
+					return c.Process.Kill()
+				}
+				return nil
+			}
+		}
 	}
 	c.Env = o.env
 	if c.Env == nil {
@@ -237,6 +318,9 @@ func runCmd(name string, args []string, o cmdOpts) error {
 	c.Dir = o.dir
 	c.WaitDelay = 5 * time.Second
 	err := c.Run()
+	if ctx != nil && ctx.Err() != nil {
+		return state.ErrCancelled
+	}
 	if errors.Is(err, exec.ErrWaitDelay) {
 		return nil
 	}
@@ -253,18 +337,23 @@ func requireCmds(names ...string) error {
 	return nil
 }
 
-func logf(format string, a ...any) {
-	fmt.Fprintf(os.Stderr, "==> "+format+"\n", a...)
-}
-
-func warnf(format string, a ...any) {
-	fmt.Fprintf(os.Stderr, "==> WARNING: "+format+"\n", a...)
-}
-
 // exitCode lets a command end with a specific status without "ERROR:".
 type exitCode int
 
 func (e exitCode) Error() string { return fmt.Sprintf("exit status %d", int(e)) }
 
 // errCancelled: the user said no or backed out. Not an error.
-var errCancelled = errors.New("cancelled")
+var errCancelled = state.ErrCancelled
+
+// drainCleanups runs every registered cleanup now without marking the process
+// as exiting. Tests that drive the backend in-process use it.
+func drainCleanups() {
+	rt.mu.Lock()
+	list := append([]cleanupFunc(nil), rt.cleanups...)
+	rt.cleanups = nil
+	rt.mu.Unlock()
+	sort.SliceStable(list, func(i, j int) bool { return list[i].id > list[j].id })
+	for _, c := range list {
+		c.fn()
+	}
+}

@@ -279,49 +279,6 @@ func TestParseNodesAndNextID(t *testing.T) {
 	}
 }
 
-func TestParseSelection(t *testing.T) {
-	ok := map[string][]int{
-		"1":       {0},
-		"1 3":     {0, 2},
-		"3,1":     {2, 0},
-		"1, 3 ,3": {0, 2},
-		"2-4":     {1, 2, 3},
-		"4 1-2":   {3, 0, 1},
-		"a":       {0, 1, 2, 3},
-		"ALL":     {0, 1, 2, 3},
-	}
-	for in, want := range ok {
-		got, err := parseSelection(in, 4, true)
-		if err != nil || !reflect.DeepEqual(got, want) {
-			t.Errorf("parseSelection(%q) = %v, %v; want %v", in, got, err, want)
-		}
-	}
-	for _, bad := range []string{"", "0", "5", "1-5", "3-1", "x", "1.5", "-1", "+1", "1-", "a1"} {
-		if got, err := parseSelection(bad, 4, true); err == nil {
-			t.Errorf("parseSelection(%q) = %v, want error", bad, got)
-		}
-	}
-	if _, err := parseSelection("a", 4, false); err == nil {
-		t.Error("'a' accepted without allowAll")
-	}
-
-	if i, err := parseChoice("", 3); i != -1 || err != nil {
-		t.Errorf("empty: %d %v", i, err)
-	}
-	if _, err := parseChoice("Q", 3); err != errQuit {
-		t.Errorf("q: %v", err)
-	}
-	if i, err := parseChoice(" 2 ", 3); i != 1 || err != nil {
-		t.Errorf("2: %d %v", i, err)
-	}
-	if _, err := parseChoice("1 2", 3); err == nil {
-		t.Error("two numbers accepted for one choice")
-	}
-	if _, err := parseChoice("1-2", 3); err == nil {
-		t.Error("range accepted for one choice")
-	}
-}
-
 func TestParseConfig(t *testing.T) {
 	c, err := parseConfig(strings.NewReader("# comment\n\nPVE_HOST=pve1.lan\nNAS_SERVER=192.0.2.5\nNAS_EXPORT_BASE=/mnt/tank/data\n"))
 	if err != nil {
@@ -413,6 +370,11 @@ func TestPassJSONHelpers(t *testing.T) {
 	if !reflect.DeepEqual(meta, []fieldMeta{{"A", "hidden"}, {"B", "text"}}) {
 		t.Errorf("meta: %v", meta)
 	}
+	// What pass-cli 2.7.1 prints.
+	meta = parseFieldMeta([]byte(`{"item":{"id":"i","content":{"title":"x","note":"n","content":{"Note":null},"extra_fields":[{"name":"A","content":{"Hidden":"v1"}},{"name":"B","content":{"Text":"v2"}}]},"state":"Active","flags":[]},"attachments":[]}`))
+	if !reflect.DeepEqual(meta, []fieldMeta{{"A", "hidden"}, {"B", "text"}}) {
+		t.Errorf("meta 2.7: %v", meta)
+	}
 	state, name := parseTSStatus([]byte(`{"BackendState":"Running","Self":{"DNSName":"music.tailnet.invalid."}}`))
 	if state != "Running" || name != "music.tailnet.invalid." {
 		t.Errorf("ts: %s %s", state, name)
@@ -461,45 +423,42 @@ func TestHostFromURL(t *testing.T) {
 	}
 }
 
-func TestNASPayload(t *testing.T) {
+func TestNASInstallScript(t *testing.T) {
 	cfg := &Config{NASServer: "192.0.2.5", NASExportBase: "/mnt/tank/data", NFSOptions: defaultNFSOptions,
 		NASPaths: map[string]string{"NAVIDROME": "/mnt/tank/media/music"}}
-	p := nasPayload(false, cfg, []string{"immich", "navidrome"})
+	p := nasInstallScript(cfg, map[string]nasAction{"immich": nasInstall, "navidrome": nasReplace})
 	for _, want := range []string{
-		"check=0\n", "opts=nfsvers=4,hard,noatime\n", "apps=(immich navidrome)\n",
+		"opts=nfsvers=4,hard,noatime\n", "apps=(immich navidrome)\n",
 		"whats=(192.0.2.5:/mnt/tank/data/immich 192.0.2.5:/mnt/tank/media/music)\n",
+		"remount=(0 1)\n",
 		"What=$what\n", "app=${apps[$i]}", "what=${whats[$i]}",
 		"Before=pve-guests.service", "Options=$opts,_netdev", "WantedBy=remote-fs.target", "systemd-escape -p --suffix=mount",
-		"changed=()", // the remount of changed units stays
+		"changed=()",
 	} {
 		if !strings.Contains(p, want) {
-			t.Errorf("payload missing %q", want)
+			t.Errorf("script missing %q", want)
 		}
 	}
-	if strings.Contains(p, "What=$what/$app") {
-		t.Error("What= still appends /<app> to a single base")
-	}
-	if !strings.Contains(nasPayload(true, cfg, []string{"immich"}), "check=1\n") {
-		t.Error("check flag")
-	}
-
 	bash, err := exec.LookPath("bash")
 	if err != nil {
 		t.Skip("no bash")
 	}
-	// The whole payload is valid bash.
-	for _, chk := range []bool{false, true} {
+	for name, s := range map[string]string{
+		"install": p,
+		"probe":   nasProbeScript([]string{"immich", "navidrome"}),
+		"marker":  markerScript("/mnt/nas/immich", "192.0.2.5:/mnt/tank/data/immich"),
+	} {
 		c := exec.Command(bash, "-n")
-		c.Stdin = strings.NewReader(nasPayload(chk, cfg, []string{"immich", "navidrome"}))
+		c.Stdin = strings.NewReader(s)
 		if out, err := c.CombinedOutput(); err != nil {
-			t.Errorf("bash -n: %v\n%s", err, out)
+			t.Errorf("%s: bash -n: %v\n%s", name, err, out)
 		}
 	}
 	// The arrays survive bash parsing element for element, even with values
 	// the config validation would never allow (quoting is not the validator's job).
 	odd := &Config{NASServer: "nas", NASExportBase: "/b", NFSOptions: "o",
 		NASPaths: map[string]string{"X": "/a b/$(id)/'q'"}}
-	head, _, _ := strings.Cut(nasPayload(true, odd, []string{"w", "x"}), "units=()")
+	head, _, _ := strings.Cut(nasInstallScript(odd, map[string]nasAction{"w": nasMount, "x": nasMount}), "command -v")
 	out, err := exec.Command(bash, "-c", head+`printf '[%s|%s]' "${apps[0]}" "${whats[0]}"; printf '[%s|%s]' "${apps[1]}" "${whats[1]}"`).Output()
 	if err != nil {
 		t.Fatal(err)
@@ -582,5 +541,11 @@ func TestConfigNASPaths(t *testing.T) {
 	e.NASPaths["Y"] = "/a b"
 	if _, err := saveConfig(e); err == nil {
 		t.Error("saveConfig accepted an invalid override")
+	}
+}
+
+func TestHeadscaleStaysOff(t *testing.T) {
+	if c, err := (&Repo{Root: ".."}).LoadConf("headscale"); err != nil || c["TAILNET"] != "no" {
+		t.Errorf("headscale must stay off its own tailnet: %v %v", c["TAILNET"], err)
 	}
 }
