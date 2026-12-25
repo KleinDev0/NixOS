@@ -292,7 +292,7 @@ func TestMarkerResultAndErrors(t *testing.T) {
 	for in, want := range map[string]string{
 		"created\t\t\n":                   "",
 		"exists\t\t\n":                    "",
-		"refused\tnotmounted\t\n":         "would have landed in the node's local folder",
+		"refused\tnotmounted\t\n":         "Set up the mount first",
 		"refused\tfstype\text4\n":         "is a ext4 mount, not NFS",
 		"refused\tsource\t192.0.2.9:/x\n": "has 192.0.2.9:/x mounted at /mnt/nas/navidrome",
 		"invisible\t\t\n":                 "Mapall User and Mapall Group",
@@ -410,7 +410,7 @@ func TestLoginNeeded(t *testing.T) {
 		}
 	}
 	why := c.loginWhy("pve2")
-	for _, sub := range []string{"pve2", "root's password on pve2", "nixlxc never sees or stores it", "authorized_keys"} {
+	for _, sub := range []string{"pve2", "root's on pve2", "nixlxc never sees it", "authorized_keys"} {
 		if !strings.Contains(why, sub) {
 			t.Errorf("loginWhy lacks %q: %s", sub, why)
 		}

@@ -434,7 +434,7 @@ func (b *backend) PlanDeploy(ctx context.Context, hosts []string, node string) (
 		}
 	}
 	p.Title = fmt.Sprintf("Deploy %s on %s", strings.Join(ordered, " "), node)
-	p.Summary = "Creates a new container per host and sets it up. A host that already has a container is never touched, so this is safe to run again."
+	p.Summary = "Creates and sets up a new container per host. Existing containers are never touched."
 	if !online {
 		p.Blockers = append(p.Blockers, fmt.Sprintf("%s is not an online node of this cluster. Pick another node.", node))
 		return p, nil
@@ -476,7 +476,7 @@ func (b *backend) PlanDeploy(ctx context.Context, hosts []string, node string) (
 			}
 			uploads = append(uploads, c["TEMPLATE"])
 			imageSteps = append(imageSteps, state.PlanStep{Target: node, Action: "Build the base image and upload it",
-				Detail: "Every container starts from it, and it isn't on " + node + " yet. It is built on this machine and copied to " + upload + " (about 270 MB). Later deploys there reuse it."})
+				Detail: "Built on this machine and copied to " + upload + " (about 270 MB). Later deploys reuse it."})
 		}
 		p.Blockers = append(p.Blockers, bl...)
 		ts, err := b.repo.HostTemplates(h)
@@ -490,7 +490,7 @@ func (b *backend) PlanDeploy(ctx context.Context, hosts []string, node string) (
 	if needToken {
 		p.NeedsRole = state.Viewer
 		p.Steps = append(p.Steps, state.PlanStep{Target: "Proton Pass", Action: "Read the secrets of " + strings.Join(ordered, ", "),
-			Detail: "All of them before anything is created, so a missing secret stops the deploy with nothing half made."})
+			Detail: "Before anything is created, so a missing secret stops the deploy early."})
 	}
 	p.Steps = append(p.Steps, imageSteps...)
 	if joins := tailnetHosts(ordered, confs); len(joins) > 0 {
@@ -499,14 +499,14 @@ func (b *backend) PlanDeploy(ctx context.Context, hosts []string, node string) (
 			when = "As soon as headscale runs, before the other hosts are created"
 		}
 		p.Steps = append(p.Steps, state.PlanStep{Target: "Tailnet", Action: "Get a single-use key for " + strings.Join(joins, ", "),
-			Detail: when + ". It is made on headscale and kept in memory. If that can't work, you are asked for one then, and not at the end."})
+			Detail: when + ". If it can't be made on headscale, you are asked for one."})
 	}
 	for _, h := range ordered {
 		p.Steps = append(p.Steps, deploySteps(b.repo, h, node, confs[h], src)...)
 	}
 	for _, h := range ordered {
 		if confs[h]["TAILNET"] != "yes" && b.repo.tailnetOnly(h) {
-			p.Warnings = append(p.Warnings, fmt.Sprintf("%s is set to stay off the tailnet, but its service only listens there, so nothing will be able to use it.", h))
+			p.Warnings = append(p.Warnings, fmt.Sprintf("%s stays off the tailnet, but its service only listens there, so it will be unreachable.", h))
 		}
 	}
 	if len(p.Blockers) > 0 {
@@ -533,16 +533,16 @@ func unpushedWarning(src rebuildSource) string {
 	if len(src.unpushed) == 0 {
 		return ""
 	}
-	return fmt.Sprintf("These files are not the same on GitHub: %s. The deploy uses yours, but containers upgrade themselves every night from the default branch there, which undoes whatever these change until you push it.", strings.Join(src.unpushed, ", "))
+	return fmt.Sprintf("Not the same on GitHub: %s. The nightly upgrade undoes these changes until you push them to the default branch.", strings.Join(src.unpushed, ", "))
 }
 
 // rebuildSteps: how the container gets its configuration.
 func rebuildSteps(h string, src rebuildSource) (steps []state.PlanStep) {
 	if src.mode == "local" {
 		steps = append(steps, state.PlanStep{Target: h, Action: "Copy this checkout into the container",
-			Detail: "The files as they are on this machine now, because " + src.why + "."})
+			Detail: "Because " + src.why + "."})
 	}
-	return append(steps, state.PlanStep{Target: h, Action: "nixos-rebuild switch", Detail: "Builds and switches to nixosConfigurations." + h + " from " + src.flakeBase + ". This can take a while."})
+	return append(steps, state.PlanStep{Target: h, Action: "nixos-rebuild switch", Detail: "Builds nixosConfigurations." + h + " from " + src.flakeBase + ". This can take a while."})
 }
 
 func deploySteps(r *Repo, h, node string, c ContainerConf, src rebuildSource) []state.PlanStep {
@@ -565,10 +565,10 @@ func deploySteps(r *Repo, h, node string, c ContainerConf, src rebuildSource) []
 	}
 	steps = append(steps, rebuildSteps(h, src)...)
 	steps = append(steps,
-		state.PlanStep{Target: h, Action: "Install the admin SSH key", Detail: "Checks that the key landed. Without it every SSH login would be refused, so the deploy stops if it didn't."},
+		state.PlanStep{Target: h, Action: "Install the admin SSH key", Detail: "The deploy stops if this fails, because every SSH login would be refused."},
 	)
 	if c["TAILNET"] == "yes" {
-		steps = append(steps, state.PlanStep{Target: h, Action: "Join the tailnet", Detail: "With its key. If this fails, the deploy still counts and you can join later."})
+		steps = append(steps, state.PlanStep{Target: h, Action: "Join the tailnet", Detail: "If this fails, you can join later."})
 	}
 	return steps
 }

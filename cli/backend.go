@@ -323,7 +323,7 @@ func (b *backend) cluster(ctx context.Context) (*Cluster, error) {
 		return nil, err
 	}
 	if cfg.PVEHost == "" {
-		return nil, errors.New("there is no Proxmox entry node in the settings yet. Set it in Settings first")
+		return nil, errors.New("no Proxmox entry node is set. Set it in Settings first")
 	}
 	if err := requireCmds("ssh"); err != nil {
 		return nil, err
@@ -445,7 +445,7 @@ func fillHosts(ctx context.Context, src clusterSource, ix *Index, inv state.Inve
 		ct, ok, ferr := ix.Find(h.Name)
 		switch {
 		case ferr != nil:
-			hs.Conflict = sentence(ferr.Error()) + " Remove the extra containers in Proxmox before acting on this host."
+			hs.Conflict = sentence(ferr.Error())
 		case ok:
 			hs.Deployed, hs.VMID, hs.Node, hs.Status = true, ct.VMID, ct.Node, ct.Status
 		}
@@ -478,7 +478,7 @@ func fillHosts(ctx context.Context, src clusterSource, ix *Index, inv state.Inve
 		snap.Hosts = append(snap.Hosts, hs)
 	}
 	if unreadable > 0 && snap.Transport == state.TransportAPI {
-		snap.TransportNote = strings.TrimSpace(snap.TransportNote + fmt.Sprintf(" The configuration of %d container(s) could not be read, so whether their NAS mounts are attached is unknown.", unreadable))
+		snap.TransportNote = strings.TrimSpace(snap.TransportNote + fmt.Sprintf(" The configuration of %d container(s) could not be read, so their NAS mounts are unknown.", unreadable))
 	}
 	return nil
 }
@@ -521,7 +521,7 @@ func (b *backend) Connect(ctx context.Context, node string) error {
 		return err
 	}
 	if cfg.PVEHost == "" {
-		return errors.New("there is no Proxmox entry node in the settings yet. Set it in Settings first")
+		return errors.New("no Proxmox entry node is set. Set it in Settings first")
 	}
 	if node != "" && node != cfg.PVEHost && !validNode(node) {
 		return fmt.Errorf("%q is not a valid node name", printable(node))
@@ -627,7 +627,7 @@ func (b *backend) LoginWeb(ctx context.Context) error {
 		return errors.New("nothing is attached that could hand the terminal to pass-cli")
 	}
 	p, err := passLoginWeb(func(c *exec.Cmd) error {
-		return fe.RunInTerminal(c, "Open the link below in your browser and log in to Proton. If your account has an extra password, pass-cli asks for it here afterwards. Ctrl-C cancels the login.")
+		return fe.RunInTerminal(c, "Open the link below and log in to Proton. If pass-cli asks for your extra password, type it here. Ctrl-C cancels.")
 	})
 	if err != nil {
 		return err
@@ -735,7 +735,7 @@ func (b *backend) ProbeAPI(ctx context.Context, s state.Settings) (state.APIProb
 // --- an ended Proton Pass session -------------------------------------------------
 
 // errSessionEnded: pass-cli no longer accepts the session.
-var errSessionEnded = errors.New("the Proton Pass session has ended, probably because it expired or was revoked. Log in again")
+var errSessionEnded = errors.New("the Proton Pass session has ended. Log in again")
 
 // sessionEnded is called with what a pass-cli read or write returned. When
 // that failed because the session itself is gone (pass-cli info fails too),

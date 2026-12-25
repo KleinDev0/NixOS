@@ -184,7 +184,7 @@ func testBackendInProcess(t *testing.T, e *env) {
 	if err := b.Connect(ctx, "pve2"); err != nil {
 		t.Fatal(err)
 	}
-	if len(fe.whys) != 1 || !strings.Contains(fe.whys[0], "root's password on pve2") || !strings.Contains(fe.whys[0], "authorized_keys") {
+	if len(fe.whys) != 1 || !strings.Contains(fe.whys[0], "root's on pve2") || !strings.Contains(fe.whys[0], "authorized_keys") {
 		t.Errorf("why: %q", fe.whys)
 	}
 	ns, err = b.NAS(ctx)
@@ -238,7 +238,7 @@ func testBackendInProcess(t *testing.T, e *env) {
 	if _, err := b.SaveSecret(ctx, state.SecretWrite{Vault: "PassCLI", Item: "admin-ssh"}); err == nil {
 		t.Error("secret saved without a session")
 	}
-	if h := b.TokenHelp(state.Viewer); !strings.Contains(h, "--role viewer") || !strings.Contains(h, "editor") {
+	if h := b.TokenHelp(state.Viewer); !strings.Contains(h, "--role viewer") || !strings.Contains(h, "VIEWER role") {
 		t.Errorf("token help: %s", h)
 	}
 	if err := b.Login(ctx, state.Viewer, e2eViewer); err != nil {
@@ -525,7 +525,7 @@ func testBackendAPI(t *testing.T, e *env) {
 	if c := s.wait(); c != 1 {
 		t.Errorf("rejected token: exit %d\n%s", c, s.output())
 	}
-	mustContain(t, strings.Join(strings.Fields(s.output()), " "), "rejected the token nixlxc@pve!other", "does not fall back to SSH", "nixlxc help api")
+	mustContain(t, strings.Join(strings.Fields(s.output()), " "), "rejected the token nixlxc@pve!other", "To read it over SSH instead", "nixlxc help api")
 	e.afterRun(s)
 
 	drainCleanups()

@@ -89,7 +89,7 @@ func auditToState(a *itemAudit, usedBy []string) state.ItemAudit {
 			}
 		case a.notHidden[f.Name] != "":
 			f.State = state.FieldNotHidden
-			ia.Issues = append(ia.Issues, fmt.Sprintf("%s is stored as a %s field, so its value can be seen in the Proton Pass app. Store the item again to make it hidden; the value can stay the same.", f.Name, a.notHidden[f.Name]))
+			ia.Issues = append(ia.Issues, fmt.Sprintf("%s is a visible %s field in Proton Pass. Store it again to hide it; the value can stay the same.", f.Name, a.notHidden[f.Name]))
 		case a.placeholder[f.Name] != "":
 			f.State = state.FieldPlaceholder
 			ia.Notes = append(ia.Notes, fmt.Sprintf("%s still holds the placeholder %q. That's fine for a first deploy; set the real value later.", f.Name, a.placeholder[f.Name]))
@@ -102,7 +102,7 @@ func auditToState(a *itemAudit, usedBy []string) state.ItemAudit {
 		ia.Issues = append(ia.Issues, fmt.Sprintf("The item has fields the template doesn't use (%s). Storing the item again drops them.", strings.Join(a.stale, ", ")))
 	}
 	if a.metaUnknown && a.state != stMissing && a.state != stDuplicate {
-		ia.Notes = append(ia.Notes, "Field types and extra fields weren't checked, because pass-cli's description of the item wasn't understood.")
+		ia.Notes = append(ia.Notes, "Field types and extra fields weren't checked: pass-cli's reply wasn't understood.")
 	}
 	return ia
 }

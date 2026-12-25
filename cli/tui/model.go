@@ -414,7 +414,7 @@ func (m *model) update(msg tea.Msg) tea.Cmd {
 		if msg.l.itemsErr == nil {
 			m.items = msg.l.items
 		}
-		m.setFlash(lvUnknown, "Logged out of Proton Pass. The secrets show as not checked again.")
+		m.setFlash(lvUnknown, "Logged out of Proton Pass.")
 		return nil
 	case connectDoneMsg:
 		m.connecting = ""
@@ -563,7 +563,7 @@ func (m *model) onKey(k tea.KeyPressMsg) tea.Cmd {
 	switch key {
 	case "ctrl+c", "q":
 		if len(m.saving) > 0 {
-			m.setFlash(lvWarn, "A secret is still being saved. Quit when that is done, within half a minute.")
+			m.setFlash(lvWarn, "A secret is still being saved. Try again in half a minute.")
 			return nil
 		}
 		if m.run != nil && !m.run.finished() {
@@ -573,7 +573,7 @@ func (m *model) onKey(k tea.KeyPressMsg) tea.Cmd {
 		if m.tab == TabSettings && m.setTab.dirty && key == "q" {
 			m.pushModal(&confirmModal{
 				title: "Quit without saving?",
-				text:  "Your settings have changes that are not saved. Quitting now throws them away.",
+				text:  "Your unsaved settings will be lost.",
 				yes:   "quit and throw the changes away",
 				no:    "stay here",
 				onYes: func(*model) tea.Cmd { return tea.Quit },
@@ -627,11 +627,11 @@ func (m *model) running() bool { return m.run != nil && !m.run.finished() }
 
 func (m *model) refuseWhileRunning() bool {
 	if m.running() {
-		m.setFlash(lvWarn, "A plan is still running. Wait for it to finish, or press p to watch it.")
+		m.setFlash(lvWarn, "A plan is still running. Press p to watch it.")
 		return true
 	}
 	if len(m.saving) > 0 {
-		m.setFlash(lvWarn, "A secret is still being saved. Try again when that is done, within half a minute.")
+		m.setFlash(lvWarn, "A secret is still being saved. Try again in half a minute.")
 		return true
 	}
 	return false
@@ -881,7 +881,7 @@ func (m *model) overlay(base []string, md modal, w, h int) []string {
 	title, body, hints := md.view(m, inner)
 	maxBody := h - 6
 	if len(body) > maxBody {
-		body = append(body[:maxBody-1], m.th.dim.Render("(more below; make the window taller to see all of it)"))
+		body = append(body[:maxBody-1], m.th.dim.Render("(more below; make the window taller)"))
 	}
 	var box []string
 	hz, c1, c2, c3, c4, side := "─", "┌", "┐", "└", "┘", "│"

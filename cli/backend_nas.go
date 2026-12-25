@@ -246,7 +246,7 @@ func nasExports(ctx context.Context, cl *Cluster, server string) (exports map[st
 	case errors.As(err, &ee) && (ee.ExitCode() == 124 || ee.ExitCode() == 137):
 		return nil, "The NAS didn't answer the export list query within " + nasCmdTimeout + " seconds."
 	}
-	return nil, "The NAS didn't answer the export list query (showmount -e). Some NFS servers don't answer it, so this doesn't mean the exports are missing; the mounts themselves show whether they work."
+	return nil, "The NAS didn't answer the export list query (showmount -e). Some NFS servers never do, so the exports may still be there."
 }
 
 // parseShowmount: the export paths in `showmount -e` output. The header and
@@ -290,7 +290,7 @@ func (b *backend) NAS(ctx context.Context) (state.NASSnapshot, error) {
 		snap.Apps = append(snap.Apps, app)
 	}
 	if !snap.Configured {
-		snap.ExportsNote = "The NAS address and export base path aren't set yet, so nothing was checked. Set them in Settings."
+		snap.ExportsNote = "The NAS address and export base path aren't set. Set them in Settings."
 		return snap, nil
 	}
 	if len(inv.NASApps) == 0 {
@@ -394,8 +394,8 @@ func planNAS(snap state.NASSnapshot, apps []string) (state.Plan, nasWork, error)
 	w := nasWork{actions: map[string]map[string]nasAction{}}
 	p := state.Plan{
 		Title: "Set up the NAS mounts",
-		Summary: "Writes one systemd mount unit per app to /etc/systemd/system on each online node and mounts it, then creates missing " +
-			nasMarker + " markers on the NAS. Nothing that is already right is touched, so it is safe to run again.",
+		Summary: "Mounts each app on every online node with a systemd unit, and creates missing " +
+			nasMarker + " markers on the NAS.",
 	}
 	sel := map[string]bool{}
 	for _, a := range apps {
@@ -413,7 +413,7 @@ func planNAS(snap state.NASSnapshot, apps []string) (state.Plan, nasWork, error)
 		return p, w, nil
 	}
 	if len(snap.Apps) == 0 {
-		p.Summary = "No host in the repo mounts anything from the NAS, so there is nothing to do."
+		p.Summary = "No host in the repo mounts anything from the NAS."
 		return p, w, nil
 	}
 	var online []string
@@ -503,7 +503,7 @@ func planNAS(snap state.NASSnapshot, apps []string) (state.Plan, nasWork, error)
 			p.Steps = append(p.Steps, state.PlanStep{
 				Target: app.Name,
 				Action: "Create the " + nasMarker + " marker",
-				Detail: fmt.Sprintf("Creates %s at the root of %s, through a node's NFS mount. First it checks on that node that %s really is an NFS mount of that export, so the marker can never end up in a node's local folder.",
+				Detail: fmt.Sprintf("Creates %s at the root of %s, after checking that %s is an NFS mount of it.",
 					nasMarker, what, nasRoot+"/"+app.Name),
 			})
 		}
@@ -513,7 +513,7 @@ func planNAS(snap state.NASSnapshot, apps []string) (state.Plan, nasWork, error)
 		return stepRank(p.Steps[i], w.order) < stepRank(p.Steps[j], w.order)
 	})
 	if len(p.Steps) == 0 {
-		p.Summary = "Everything is already in place: each app is mounted from the right export on every node that was checked, and its marker exists."
+		p.Summary = "Everything is already in place on the nodes that were checked."
 		return p, w, nil
 	}
 	var nodes []string
@@ -523,7 +523,7 @@ func planNAS(snap state.NASSnapshot, apps []string) (state.Plan, nasWork, error)
 	} else {
 		p.Title = "Create the NAS " + plural(len(w.markers), "marker", "markers")
 		p.Summary = "Every mount is already in place, so only the missing " + nasMarker + " " + plural(len(w.markers), "marker is", "markers are") +
-			" created on the NAS. Nothing else is touched, so it is safe to run again."
+			" created on the NAS."
 	}
 	return p, w, nil
 }
@@ -772,7 +772,7 @@ func markerError(r markerResult, app, node string, e nasExpect) error {
 	case "refused":
 		switch r.Kind {
 		case "notmounted":
-			return fmt.Errorf("%s is not mounted on %s, so the marker for %s was not created: it would have landed in the node's local folder, which is exactly what the marker is there to catch. Set up the mount first", e.Where, node, app)
+			return fmt.Errorf("%s is not mounted on %s, so the marker for %s was not created. Set up the mount first", e.Where, node, app)
 		case "fstype":
 			return fmt.Errorf("%s on %s is a %s mount, not NFS, so the marker for %s was not created", e.Where, node, orUnknown(r.Detail), app)
 		default:

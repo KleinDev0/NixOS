@@ -50,24 +50,24 @@ var baseFields = []setField{
 	{
 		key:   state.FieldPVEHost,
 		label: "Proxmox entry node",
-		help: "The Proxmox node nixlxc connects to first, as root over SSH. Any node of the cluster works: nixlxc finds the others from it.\n\n" +
-			"Use its address, or a name your SSH configuration knows. For example: pve1.example.invalid or 192.0.2.10.\n\n" +
-			"No SSH key is needed: without one, ssh asks for root's password on that node when nixlxc first connects, and nixlxc never sees it. To stop being asked, add your SSH public key to /root/.ssh/authorized_keys on one node; the cluster shares that file with the others.",
+		help: "The Proxmox node to connect to first, as root over SSH. Any node of the cluster works.\n\n" +
+			"An address, or a name from your SSH configuration, such as pve1.example.invalid or 192.0.2.10.\n\n" +
+			"Without an SSH key, ssh asks for root's password. To stop being asked, add your public key to /root/.ssh/authorized_keys on one node; the cluster shares it.",
 		get: func(s *state.Settings) string { return s.PVEHost },
 		set: func(s *state.Settings, v string) { s.PVEHost = v },
 	},
 	{
 		key:   state.FieldNASServer,
 		label: "NAS address",
-		help: "The NAS that serves the NFS exports. Every Proxmox node mounts the exports from it. Only needed when a host stores data on the NAS.\n\n" +
-			"Use its LAN address or local name, without http://. For example: nas.example.invalid or 192.0.2.20.",
+		help: "The NAS that serves the NFS exports. Only needed when a host stores data on it.\n\n" +
+			"Its LAN address or local name, without http://, such as nas.example.invalid or 192.0.2.20.",
 		get: func(s *state.Settings) string { return s.NASServer },
 		set: func(s *state.Settings, v string) { s.NASServer = v },
 	},
 	{
 		key:   state.FieldNASExportBase,
 		label: "NAS export base path",
-		help: "The directory on the NAS under which every data source has its own export. A data source called photos is expected at this path followed by /photos, unless it has a custom path below.\n\n" +
+		help: "The NAS directory that holds one export per app: photos is expected at this path followed by /photos, unless it has a custom path below.\n\n" +
 			"For example: /mnt/tank/apps.",
 		get: func(s *state.Settings) string { return s.NASExportBase },
 		set: func(s *state.Settings, v string) { s.NASExportBase = v },
@@ -75,7 +75,7 @@ var baseFields = []setField{
 	{
 		key:   state.FieldNFSOptions,
 		label: "NFS mount options",
-		help:  "The options the nodes mount the NFS exports with, written as for mount -o. Leave it empty to use nixlxc's defaults.",
+		help:  "Mount options for the NFS exports, written as for mount -o. Leave it empty for the defaults.",
 		get:   func(s *state.Settings) string { return s.NFSOptions },
 		set:   func(s *state.Settings, v string) { s.NFSOptions = v },
 		def:   func(*state.Settings) string { return "nixlxc's defaults" },
@@ -90,7 +90,7 @@ func apiHelp(m *model) string {
 	return ""
 }
 
-const apiKeysHelp = "Press t to test the connection with the values on this screen, saved or not, and h to read the instructions below in a larger window."
+const apiKeysHelp = "Press t to test the values on screen, and h to read the instructions below in a larger window."
 
 // apiFields are shown only when the backend implements state.APIBackend.
 var apiFields = []setField{
@@ -99,8 +99,8 @@ var apiFields = []setField{
 		label:   "API address",
 		section: secAPI,
 		api:     true,
-		help: "Where the Proxmox API answers: https:// with a node's name or address, and the port if it isn't 8006. Leave it empty to use the entry node on port 8006.\n\n" +
-			"With an API token set, the Hosts tab reads the cluster through this address with the token, instead of logging in as root over SSH. Everything that changes something still uses SSH.\n\n" + apiKeysHelp,
+		help: "The Proxmox API's address: https:// with a node's name or address, and the port if it isn't 8006. Leave it empty to use the entry node.\n\n" +
+			"With an API token set, the Hosts tab reads the cluster this way instead of over SSH. Changes still use SSH.\n\n" + apiKeysHelp,
 		helpFn: apiHelp,
 		get:    func(s *state.Settings) string { return s.APIURL },
 		set:    func(s *state.Settings, v string) { s.APIURL = v },
@@ -116,8 +116,8 @@ var apiFields = []setField{
 		label:   "API token ID",
 		section: secAPI,
 		api:     true,
-		help: "The full ID of a read-only Proxmox API token, user@realm!name, for example nixlxc@pve!dashboard. It is not secret.\n\n" +
-			"The token needs only the VM.Audit privilege on /vms. The instructions below create exactly that.\n\n" + apiKeysHelp,
+		help: "The full ID of a read-only Proxmox API token, user@realm!name, such as nixlxc@pve!dashboard. It is not secret.\n\n" +
+			"It needs only the VM.Audit privilege on /vms.\n\n" + apiKeysHelp,
 		helpFn: apiHelp,
 		get:    func(s *state.Settings) string { return s.APITokenID },
 		set: func(s *state.Settings, v string) {
@@ -133,8 +133,8 @@ var apiFields = []setField{
 		section: secAPI,
 		api:     true,
 		secret:  true,
-		help: "The token's secret, the value Proxmox shows once when the token is created (a UUID). It is typed hidden, never shown, and kept only in your settings file. Leave it alone to keep the stored one; press x to remove the token.\n\n" +
-			"Proxmox cannot show the secret again. If it is lost, create a new token as described below.\n\n" + apiKeysHelp,
+		help: "The token's secret, a UUID that Proxmox shows only once. It is never shown here and is kept only in your settings file. Press x to remove the token.\n\n" +
+			"If it is lost, create a new token as described below.\n\n" + apiKeysHelp,
 		helpFn: apiHelp,
 		get:    func(s *state.Settings) string { return s.APITokenSecret },
 		set: func(s *state.Settings, v string) {
@@ -172,8 +172,8 @@ var apiFields = []setField{
 		label:   "Certificate fingerprint",
 		section: secAPI,
 		api:     true,
-		help: "The SHA-256 fingerprint of the API's TLS certificate, AA:BB:..., pinned so that nixlxc accepts exactly that certificate. Proxmox uses a self-signed certificate by default, so this is normally needed.\n\n" +
-			"The easiest way to fill it in: press t to test the connection, compare the fingerprint the server presents with the node's own, and press p to pin it if they match. Leave it empty only when the node has a certificate from an authority this machine trusts.\n\n" + apiKeysHelp,
+		help: "The SHA-256 fingerprint of the API's TLS certificate (AA:BB:...); only that certificate is accepted. Proxmox's default self-signed certificate needs it.\n\n" +
+			"To fill it in: press t, compare the fingerprint with the node's own, and press p if they match. Leave it empty only if an authority this machine trusts signed the certificate.\n\n" + apiKeysHelp,
 		helpFn: apiHelp,
 		get:    func(s *state.Settings) string { return s.APIFingerprint },
 		set:    func(s *state.Settings, v string) { s.APIFingerprint = v },
@@ -221,7 +221,7 @@ func appField(app string) setField {
 			}
 			return strings.TrimRight(s.NASExportBase, "/") + "/" + app
 		},
-		help: "The export on the NAS that " + app + " is mounted from. Leave it empty to use the default, the base path followed by /" + app + ". Set it when the dataset lives somewhere else on the NAS.",
+		help: "Where the NAS exports " + app + ". Leave it empty for the default, the base path followed by /" + app + ".",
 	}
 }
 
@@ -234,7 +234,7 @@ func staleField(key string) setField {
 		label:   key,
 		stale:   key,
 		section: secNASPaths,
-		help:    "Your settings file has a custom export path under " + key + ", but no host in the repo uses a data source by that name any more. It does no harm and is kept until you remove it: press d, then s to save.",
+		help:    "No host uses the custom path " + key + " any more. Press d to remove it, then s to save.",
 		get: func(s *state.Settings) string {
 			if contains(s.StaleOverrides, key) {
 				return key
@@ -338,8 +338,8 @@ func (t *settingsTab) view(m *model, w, h int) []string {
 		out = append(out, wrapIndent(th.glyph(lvBad, 0)+" ", th.bad.Render("The settings file could not be read: "+errText(m.setErr)), w)...)
 	}
 	if m.setErr == nil && !m.settings.Exists {
-		out = append(out, wrapLines("Welcome. Before nixlxc can reach your Proxmox cluster and your NAS, it needs a few settings for this machine. They are saved in "+m.settings.Path+", never in the repository.", w)...)
-		out = append(out, wrapLines("Fill in the entry node and the NAS: select a setting and press enter to change it, then press s to save.", w)...)
+		out = append(out, wrapLines("Welcome. nixlxc needs a few settings first. They are saved in "+m.settings.Path+", never in the repository.", w)...)
+		out = append(out, wrapLines("Select a setting and press enter to change it, then press s to save.", w)...)
 	} else if m.setErr == nil {
 		out = append(out, th.trunc(th.dim.Render("Saved in ")+m.settings.Path, w))
 	}
@@ -459,7 +459,7 @@ func (t *settingsTab) connectionLines(m *model, w int) []string {
 	case m.clusterSrc.login != nil:
 		pc = th.mark(lvWarn, m.clusterSrc.login.Reason+" Press c to log in.", 0)
 	case m.clusterSrc.err != nil && m.clusterTransport == state.TransportAPI:
-		pc = th.mark(lvBad, "the cluster could not be read through the API. The Hosts tab says why; press t on an API setting to test it.", 0)
+		pc = th.mark(lvBad, "not read through the API. The Hosts tab says why.", 0)
 	case m.clusterSrc.err != nil:
 		pc = th.mark(lvBad, "could not connect: "+errText(m.clusterSrc.err), 0)
 	case m.clusterSrc.have:
@@ -492,7 +492,7 @@ func (t *settingsTab) connectionLines(m *model, w int) []string {
 	case m.nasSrc.loading && !m.nasSrc.have:
 		nc = th.mark(lvBusy, "checking", m.frame)
 	case m.nasSrc.login != nil:
-		nc = th.mark(lvWarn, "not checked, because the entry node needs a login. Press c to log in.", 0)
+		nc = th.mark(lvWarn, "not checked. Press c to log in to the entry node.", 0)
 	case m.nasSrc.err != nil:
 		nc = th.mark(lvBad, "could not check: "+errText(m.nasSrc.err), 0)
 	case m.nasSrc.have && !m.nas.Configured:
@@ -624,7 +624,7 @@ func (t *settingsTab) key(m *model, k tea.KeyPressMsg) tea.Cmd {
 		if t.dirty {
 			t.reset(m)
 			t.errs = nil
-			m.setFlash(lvUnknown, "Changes undone. The saved settings are shown again.")
+			m.setFlash(lvUnknown, "Changes undone.")
 		}
 		return nil
 	case "s":
@@ -644,7 +644,7 @@ func (t *settingsTab) key(m *model, k tea.KeyPressMsg) tea.Cmd {
 			f.set(&t.draft, "")
 			t.markDirty(m)
 			if t.dirty {
-				m.setFlash(lvWarn, "Changed but not saved. Press s to save the settings, or u to undo.")
+				m.setFlash(lvWarn, "Not saved yet. Press s to save, or u to undo.")
 			}
 		}
 		return nil
@@ -666,7 +666,7 @@ func (t *settingsTab) key(m *model, k tea.KeyPressMsg) tea.Cmd {
 		}
 		m.pushModal(&confirmModal{
 			title: "Remove the API token?",
-			text:  "The token ID and its secret are removed from your settings when you save, and the Hosts tab reads the cluster over SSH again. The token itself still exists in Proxmox: delete it there too if nothing else uses it (Datacenter, Permissions, API Tokens).",
+			text:  "The Hosts tab then reads the cluster over SSH. The token still exists in Proxmox: delete it there too if nothing else uses it (Datacenter, Permissions, API Tokens).",
 			yes:   "remove it (then press s to save)",
 			no:    "keep it",
 			onYes: func(m *model) tea.Cmd {
@@ -686,7 +686,7 @@ func (t *settingsTab) key(m *model, k tea.KeyPressMsg) tea.Cmd {
 		}
 		f := fields[t.cur]
 		if f.stale != "" {
-			m.setFlash(lvUnknown, "This custom path is for an app no host uses, so it can only be removed: press d, then s.")
+			m.setFlash(lvUnknown, "No host uses this path, so it can only be removed: press d, then s.")
 			return nil
 		}
 		t.editing = true
@@ -745,7 +745,7 @@ func (t *settingsTab) editKey(m *model, k tea.KeyPressMsg) tea.Cmd {
 		delete(t.errs, f.key)
 		t.markDirty(m)
 		if t.dirty {
-			m.setFlash(lvWarn, "Changed but not saved. Press s to save the settings, or u to undo.")
+			m.setFlash(lvWarn, "Not saved yet. Press s to save, or u to undo.")
 		}
 		return nil
 	}
@@ -797,7 +797,7 @@ func (t *settingsTab) onSaved(m *model, r saveDoneMsg) tea.Cmd {
 		if _, bad := t.errs[state.FieldAPITokenSecret]; bad {
 			t.draft.APITokenSecret = ""
 		}
-		m.setFlash(lvBad, fmt.Sprintf("Nothing was saved: %d %s not valid. The details say what is expected.", len(r.errs), plural(len(r.errs), "setting is", "settings are")))
+		m.setFlash(lvBad, fmt.Sprintf("Nothing was saved: %d %s not valid.", len(r.errs), plural(len(r.errs), "setting is", "settings are")))
 		// Jump to the first one.
 		for i, f := range t.fields(m) {
 			if _, ok := t.errs[f.key]; ok {
@@ -810,7 +810,7 @@ func (t *settingsTab) onSaved(m *model, r saveDoneMsg) tea.Cmd {
 	}
 	t.errs = nil
 	t.dirty = false
-	return m.afterSettingsSaved("Settings saved. Reading the cluster and the NAS with them.")
+	return m.afterSettingsSaved("Settings saved.")
 }
 
 func (m *model) settingsBadge() (string, level, string, string) {

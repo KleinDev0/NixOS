@@ -271,7 +271,7 @@ func (r *Repo) commitFile(ctx context.Context, file, msg string) string {
 	for _, v := range []string{"GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"} {
 		id, err := r.git(ctx, "var", v)
 		if err != nil || !strings.Contains(id, noReply+">") {
-			return "It is saved but not committed, because git is not set to use a GitHub no-reply address here, and this repo is public. Set user.email for this repo first."
+			return "Saved but not committed: git has no GitHub no-reply address here. Set user.email for this repo first."
 		}
 	}
 	if _, err := r.git(ctx, "add", "--", file); err != nil {
@@ -296,7 +296,7 @@ func (r *Repo) push(ctx context.Context) string {
 	}
 	for _, id := range strings.Fields(ids) {
 		if !strings.HasSuffix(id, noReply) {
-			return "Not pushed: a commit on " + branch + " carries an email address that is not a GitHub no-reply one, and the repo is public."
+			return "Not pushed: a commit on " + branch + " carries an email address that is not a GitHub no-reply one."
 		}
 	}
 	if _, err := r.git(ctx, "push", "--quiet", "origin", "HEAD:refs/heads/"+branch); err != nil {

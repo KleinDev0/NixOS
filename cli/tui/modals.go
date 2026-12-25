@@ -148,7 +148,7 @@ func (b *busyModal) animating() bool { return true }
 
 func (b *busyModal) key(m *model, k tea.KeyPressMsg) (bool, tea.Cmd) {
 	if k.String() == "esc" {
-		m.setFlash(lvUnknown, "Stopped working out the plan. Nothing was changed.")
+		m.setFlash(lvUnknown, "Cancelled. Nothing was changed.")
 		return true, nil
 	}
 	if k.String() == "ctrl+c" {
@@ -161,7 +161,7 @@ func (b *busyModal) view(m *model, w int) (string, []string, []hint) {
 	return "Working it out", []string{
 			m.th.mark(lvBusy, b.text, m.frame),
 			"",
-			m.th.dim.Render("This only reads. Nothing changes until you accept the plan."),
+			m.th.dim.Render("Nothing changes until you accept the plan."),
 		},
 		[]hint{{"esc", "never mind"}}
 }
@@ -238,7 +238,7 @@ func (hm *helpModal) view(m *model, w int) (string, []string, []hint) {
 	var l []string
 	sec := func(s string) { l = append(l, "", th.bold.Render(s)) }
 	row := func(k, d string) { l = append(l, wrapIndent("  "+th.fit(th.keyStyle.Render(k), 12)+" ", d, w)...) }
-	l = append(l, wrapLines("Every tab shows a table and, for the selected row, the details. Reading never changes anything. Every change is shown first as a plan, and only happens when you press y on it.", w)...)
+	l = append(l, wrapLines("Changes to nodes and containers are shown as a plan first, and only run when you press y.", w)...)
 	switch {
 	case m.screen == screenReview:
 		sec("Reviewing a plan")
@@ -254,18 +254,18 @@ func (hm *helpModal) view(m *model, w int) (string, []string, []hint) {
 		row("space", "select or unselect a host that is not deployed yet")
 		row("d", "deploy the selected hosts, or the host under the cursor")
 		row("u", "update a running container from the repo")
-		row("e", "change the tailnet name, and the port that port 80 leads to")
+		row("e", "change the tailnet name and port 80")
 		row("s", "send the secrets again and restart its services")
 		row("j", "join the container to the tailnet, or join it again")
 		row("t", "include the host in the tailnet, or leave it out")
-		row("c", "log in to a node when it needs a password; ssh asks for it")
+		row("c", "log in to a node that needs a password")
 		row("esc", "clear the selection")
 	case m.tab == TabSecrets:
 		sec("Secrets")
 		row("c", "log in to Proton Pass and check every item")
-		row("f", "go to the next missing field and enter its value")
-		row("e", "enter a new value for the selected field (enter does the same)")
-		row("", "A value is saved to Proton Pass as soon as you confirm it, one field at a time.")
+		row("f", "enter the next missing value")
+		row("e", "change the selected field (or enter)")
+		row("", "Each value is saved as soon as you confirm it.")
 		row("l", "log out of Proton Pass")
 	case m.tab == TabNAS:
 		sec("NAS")
@@ -277,14 +277,14 @@ func (hm *helpModal) view(m *model, w int) (string, []string, []hint) {
 		sec("Settings")
 		row("enter", "change the selected setting")
 		row("s", "save the changes")
-		row("u", "undo the changes that are not saved yet")
-		row("d", "remove a custom path, so the default is used, or a custom path no host uses")
+		row("u", "undo unsaved changes")
+		row("d", "remove a custom path")
 		if m.apiBackend() != nil {
 			sec("Proxmox API settings")
-			row("t", "test the connection with the values on the screen, saved or not")
+			row("t", "test the connection with the values on screen")
 			row("h", "read how to create the read-only API token")
 			row("x", "remove the API token from the settings (saved with s)")
-			row("p", "in the test window: pin the fingerprint the server presented, after comparing it with the node's own")
+			row("p", "in the test window: pin the fingerprint, after comparing it with the node's own")
 		}
 	}
 	sec("Symbols")
@@ -331,7 +331,7 @@ func (tm *termModal) view(m *model, w int) (string, []string, []hint) {
 	var l []string
 	l = append(l, wrapLines(tm.why, w)...)
 	l = append(l, "")
-	l = append(l, wrapLines("When you press enter, the dashboard steps aside and "+p+" takes over this terminal. What you type then goes to "+p+" itself, not to nixlxc. The dashboard comes back as soon as "+p+" finishes.", w)...)
+	l = append(l, wrapLines(p+" takes over this terminal until it finishes.", w)...)
 	return p + " needs to ask you something", l, []hint{{"enter", "hand the terminal to " + p}, {"esc", "cancel"}}
 }
 
@@ -358,7 +358,7 @@ func (a *askModal) key(m *model, k tea.KeyPressMsg) (bool, tea.Cmd) {
 	switch k.String() {
 	case "enter":
 		if a.in.empty() && !a.q.Optional {
-			a.err = "An answer is needed here. Press esc to cancel the plan instead."
+			a.err = "An answer is needed. Press esc to cancel the plan."
 			return false, nil
 		}
 		v := a.in.value()
@@ -450,14 +450,14 @@ func (l *loginModal) result(m *model, msg tea.Msg) (bool, tea.Cmd) {
 	l.waiting = false
 	switch {
 	case errors.Is(r.err, state.ErrCancelled):
-		l.err = "The login was cancelled. Press enter to start it again."
+		l.err = "Login cancelled. Press enter to try again."
 		return true, nil
 	case r.err != nil:
 		l.err = "Not logged in: " + errText(r.err) + " Press enter to try again."
 		return true, nil
 	}
 	m.closeModalWhere(func(md modal) bool { return md == l })
-	m.setFlash(lvGood, "Logged in to Proton Pass. This login can read and write.")
+	m.setFlash(lvGood, "Logged in to Proton Pass.")
 	return true, m.loggedIn(l.then)
 }
 
@@ -480,14 +480,13 @@ func (l *loginModal) view(m *model, w int) (string, []string, []hint) {
 	out := wrapLines(intro+". Press enter and pass-cli takes over this terminal:", w)
 	out = append(out, "")
 	for i, s := range []string{
-		"It prints a link. Open it in your browser and log in to Proton.",
-		"If your account has an extra password, type it here when pass-cli asks.",
-		"The dashboard comes back by itself, logged in.",
+		"Open the link it prints and log in to Proton.",
+		"If pass-cli asks for your extra password, type it here.",
 	} {
 		out = append(out, wrapIndent(fmt.Sprintf("  %d. ", i+1), s, w)...)
 	}
 	out = append(out, "")
-	for _, s := range wrapLines("There is nothing to create first. This login can read and change your whole Proton Pass account; nixlxc uses it only for the items on the Secrets tab, keeps it in memory, and logs out when it quits. To limit it to one vault, press t and use an access token.", w) {
+	for _, s := range wrapLines("This login can read and change your whole Proton Pass account. nixlxc uses it only for the items on the Secrets tab and logs out when it quits. To limit it to one vault, press t.", w) {
 		out = append(out, th.dim.Render(s))
 	}
 	switch {
@@ -536,7 +535,7 @@ func (t *tokenModal) key(m *model, k tea.KeyPressMsg) (bool, tea.Cmd) {
 	switch k.String() {
 	case "esc":
 		t.in.wipe()
-		m.setFlash(lvUnknown, "No token was given, so nothing was done.")
+		m.setFlash(lvUnknown, "No token was given.")
 		return true, nil
 	case "enter":
 		if t.in.empty() {
@@ -583,7 +582,7 @@ func (t *tokenModal) view(m *model, w int) (string, []string, []hint) {
 	if t.why != "" {
 		intro += " " + t.why
 	}
-	intro += ". It is only kept in memory for this session."
+	intro += ". It is only kept in memory."
 	l = append(l, wrapLines(intro, w)...)
 	l = append(l, "")
 	help := wrapHelp(t.help, w)
@@ -654,7 +653,7 @@ type secretSavedMsg struct {
 // ended since the box was opened.
 func (s *secretEntryModal) save(m *model, fields map[string]state.FieldInput) (bool, tea.Cmd) {
 	if m.running() {
-		s.err = "A plan is still running. Wait for it to finish, then press enter again."
+		s.err = "A plan is still running. Try again when it finishes."
 		return false, nil
 	}
 	s.err = ""
@@ -680,7 +679,7 @@ func (m *model) onSecretSaved(msg secretSavedMsg) tea.Cmd {
 	delete(m.saving, s.t.key())
 	s.saving = false
 	if msg.err != nil {
-		s.err = msg.field + " was not saved: " + errText(msg.err) + " What you typed is still here: press enter to try again."
+		s.err = msg.field + " was not saved: " + errText(msg.err) + " Press enter to try again."
 		open := false
 		for _, md := range m.modals {
 			open = open || md == modal(s)
@@ -719,7 +718,7 @@ func (m *model) onSecretSaved(msg secretSavedMsg) tea.Cmd {
 func (s *secretEntryModal) key(m *model, k tea.KeyPressMsg) (bool, tea.Cmd) {
 	if s.saving {
 		if k.String() == "esc" {
-			m.setFlash(lvBusy, s.t.field.Name+" is being saved. You can go on with the next one: press f.")
+			m.setFlash(lvBusy, s.t.field.Name+" is being saved. Press f for the next one.")
 			return true, nil
 		}
 		return false, nil
@@ -735,7 +734,7 @@ func (s *secretEntryModal) key(m *model, k tea.KeyPressMsg) (bool, tea.Cmd) {
 		return false, nil
 	case "ctrl+g":
 		if !s.t.field.CanGenerate {
-			s.err = "A random value is not valid for this field. Type the value instead."
+			s.err = "A random value is not valid here. Type the value instead."
 			return false, nil
 		}
 		return s.save(m, map[string]state.FieldInput{name: {Generate: true}})
@@ -746,7 +745,7 @@ func (s *secretEntryModal) key(m *model, k tea.KeyPressMsg) (bool, tea.Cmd) {
 		return s.save(m, nil)
 	case "enter":
 		if s.a.empty() && s.b.empty() {
-			s.err = "Type the value twice, or press esc to leave the field as it is."
+			s.err = "Type the value twice."
 			return false, nil
 		}
 		if s.focus == 0 && s.b.empty() {
@@ -787,9 +786,9 @@ func (s *secretEntryModal) view(m *model, w int) (string, []string, []hint) {
 	case t.field.GetIt != "":
 		l = append(l, wrapIndent(th.bold.Render("Where to get it: "), t.field.GetIt, w)...)
 	case t.template != "":
-		l = append(l, wrapIndent(th.bold.Render("Where to get it: "), "The template "+t.template+" does not say. Look at what the service needs this value for, and add a \"# Get it:\" line above the field in the template so the next person knows.", w)...)
+		l = append(l, wrapIndent(th.bold.Render("Where to get it: "), "The template "+t.template+" does not say.", w)...)
 	default:
-		l = append(l, wrapIndent(th.bold.Render("Where to get it: "), "The template does not say. Add a \"# Get it:\" line above the field in the template.", w)...)
+		l = append(l, wrapIndent(th.bold.Render("Where to get it: "), "The template does not say.", w)...)
 	}
 	l = append(l, "")
 	if hasValue(t.field.State) {
@@ -804,12 +803,12 @@ func (s *secretEntryModal) view(m *model, w int) (string, []string, []hint) {
 	title := "Set " + t.field.Name
 	switch {
 	case s.saving:
-		l = append(l, th.mark(lvBusy, "Saving it to Proton Pass and reading it back. This can take 20 seconds.", m.frame))
+		l = append(l, th.mark(lvBusy, "Saving to Proton Pass. This can take 20 seconds.", m.frame))
 		return title, l, []hint{{"esc", "go on; it keeps saving"}}
 	case s.err != "":
 		l = append(l, wrapIndent(th.glyph(lvBad, 0)+" ", th.bad.Render(s.err), w)...)
 	default:
-		l = append(l, th.dim.Render("Values are never shown. Enter saves this one to Proton Pass right away."))
+		l = append(l, th.dim.Render("Values are never shown."))
 	}
 	hs := []hint{{"enter", "save"}}
 	if t.field.CanGenerate {
@@ -894,7 +893,7 @@ func (nm *nodeModal) view(m *model, w int) (string, []string, []hint) {
 		l = append(l, p+s)
 	}
 	if nm.cur < 0 {
-		l = append(l, "", th.mark(lvBad, "No node is online, so there is nowhere to deploy to.", 0))
+		l = append(l, "", th.mark(lvBad, "No node is online.", 0))
 	}
 	return "Choose the node", l, []hint{{"enter", "use this node"}, {"esc", "cancel"}}
 }

@@ -115,8 +115,8 @@ func promptURL() (string, error) {
 		Title: "Headscale URL",
 		Help: "The Headscale address couldn't be read from the headscale container (" + headscaleURLVar + " in " + headscaleEnvCT + ").\n" +
 			"Type the address your containers use to reach Headscale, for example https://headscale.<your-domain>.\n" +
-			"It is the same value as " + headscaleURLVar + " in the headscale item in Proton Pass. It isn't secret and is only passed\n" +
-			"to tailscale up as --login-server. Leave it empty to skip joining the tailnet; you can join later.",
+			"It is " + headscaleURLVar + " in the headscale item in Proton Pass.\n" +
+			"Leave it empty to skip joining for now.",
 		Optional: true,
 	})
 	if err != nil {
@@ -136,9 +136,7 @@ Create a key on the Headscale server your URL leads to, then paste it below:
 
   sudo %s
 
-The key works once and expires after %s, so create it right before you paste it.
-It is tagged %s, so the container joins with only that tag's access. nixlxc
-keeps it in memory, uses it once in the container, then deletes it there.
+The key works once, expires after %s and is tagged %s.
 Press Enter without a key to leave %s off the tailnet for now.`, why, mintCmd(ttl), ttl, tailnetTags, host)
 	k, err := askUser(state.Prompt{Title: "Tailnet key for " + host, Help: help, Hidden: true, Optional: true})
 	if err != nil {
@@ -300,10 +298,10 @@ func (b *backend) PlanJoin(ctx context.Context, host string, force bool) (state.
 	_ = cl.run(ct.Node, ctCommand(ct.VMID, "tailscale status --json --peers=false"), cmdOpts{ctx: ctx, stdout: &out, stderr: io.Discard})
 	st, name := parseTSStatus(out.Bytes())
 	if st == "Running" && !force {
-		p.Summary = fmt.Sprintf("%s is already on the tailnet as %s, so there is nothing to do. Use the forced variant to log it out and register it again.", host, name)
+		p.Summary = fmt.Sprintf("%s is already on the tailnet as %s.", host, name)
 		return p, nil
 	}
-	p.Summary = "Registers the container with Headscale using a single-use key that is minted right now and deleted after use. Safe to repeat."
+	p.Summary = "Registers the container with Headscale using a single-use key."
 	if force && st == "Running" {
 		p.Title = "Register " + host + " with the tailnet again"
 		p.Steps = append(p.Steps, state.PlanStep{Target: host, Action: "Log out of the tailnet", Detail: "Its current tailnet identity (" + name + ") is dropped first."})
@@ -316,8 +314,8 @@ func (b *backend) PlanJoin(ctx context.Context, host string, force bool) (state.
 		p.Warnings = append(p.Warnings, "The headscale container isn't running, so you'll be asked for a key instead.")
 	default:
 		p.Steps = append(p.Steps,
-			state.PlanStep{Target: headscaleHost, Action: "Read the Headscale URL", Detail: "From " + headscaleEnvCT + " in the headscale container. If it can't be read, you'll be asked for it."},
-			state.PlanStep{Target: headscaleHost, Action: "Mint a single-use pre-auth key", Detail: fmt.Sprintf("Tagged %s, valid for %s. If the URL leads to another Headscale server, or minting fails, you'll be asked for a key.", tailnetTags, preauthKeyTTL)})
+			state.PlanStep{Target: headscaleHost, Action: "Read the Headscale URL", Detail: "From " + headscaleEnvCT + ". If it can't be read, you'll be asked for it."},
+			state.PlanStep{Target: headscaleHost, Action: "Mint a single-use pre-auth key", Detail: fmt.Sprintf("Tagged %s, valid for %s. If this fails, you'll be asked for a key.", tailnetTags, preauthKeyTTL)})
 	}
 	p.Steps = append(p.Steps, state.PlanStep{Target: host, Action: "Join the tailnet", Detail: "Runs tailscale up with the key from a file, then deletes the file."})
 	vmid := ct.VMID

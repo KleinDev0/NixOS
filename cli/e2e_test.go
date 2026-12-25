@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -291,6 +292,9 @@ func setupEnv(t *testing.T) *env {
 	// The fixture NAS has two datasets; headscale's nightly copy is a third.
 	hc := filepath.Join(e.repo, "hosts", "headscale", "container.conf")
 	writeFile(t, hc, strings.Replace(readFile(t, hc), "\nMP0=", "\n#MP0=", 1))
+	// The names and ports set on the real hosts would show up in the forms.
+	mc := filepath.Join(e.repo, "hosts", "music", "container.conf")
+	writeFile(t, mc, regexp.MustCompile(`(?m)^(TAILNET_NAME|WEB_PORT)=.*\n`).ReplaceAllString(readFile(t, mc), ""))
 	run(t, work, realGit, "init", "-q", "--bare", "origin.git")
 	run(t, e.repo, realGit, "init", "-q", "-b", "main")
 	run(t, e.repo, realGit, "add", "-A")
@@ -550,7 +554,7 @@ func TestE2E(t *testing.T) {
 			t.Fatalf("exit %d\n%s", c, s.output())
 		}
 		out := strings.Join(strings.Fields(s.output()), " ")
-		mustContain(t, out, "because it has changes that are not committed", "not the same on GitHub: hosts/music/default.nix. The deploy uses yours", "rebuild source: local")
+		mustContain(t, out, "Because it has changes that are not committed", "ot the same on GitHub: hosts/music/default.nix. The nightly upgrade undoes", "rebuild source: local")
 		if got := readFile(t, filepath.Join(e.stub, "ctfs", "103", "rebuilt-from")); got != "path:/root/nixos-configs#music" {
 			t.Errorf("rebuilt from %q", got)
 		}
@@ -658,7 +662,7 @@ func TestE2E(t *testing.T) {
 		writeFile(t, f, orig+"TAILNET=no\n")
 		defer writeFile(t, f, orig)
 		s := e.start([]string{"STUB_PUBLIC=1"}, "deploy", "music")
-		s.expect("nothing will be able to use it")
+		s.expect("music stays off the tailnet")
 		s.expect("[y/N]")
 		s.send("y")
 		s.expect("(hidden):")
@@ -837,7 +841,7 @@ func TestE2E(t *testing.T) {
 		s := e.startUI([]string{"STUB_ALLOW_BATCH_MASTER=1"})
 		s.waitScreen("1 Hosts", "read over SSH", "update waiting")
 		s.keys("down", "down", "e")
-		s.waitScreen("Settings of music", "Listening now: 4533 Navidrome Media Server")
+		s.waitScreen("Settings of music", "Listening now", "4533   Navidrome Media Server")
 		s.keys("ctrl+u", "tunes", "tab", "4533", "tab", " ", "enter")
 		s.waitScreen("Update music now?", "Saved, committed and pushed.")
 		s.keys("n")
@@ -1082,7 +1086,7 @@ func TestE2E(t *testing.T) {
 		s.waitGone("login needed", "checking")
 		s.waitScreen("immich", "no marker")
 		s.keys("a")
-		s.waitScreen("Review the plan: Create the NAS marker", "Create the .nas marker", "y accept this plan")
+		s.waitScreen("Review the plan: Create the NAS marker", "Create the .nas marker", "y accept and run")
 		if _, err := os.Stat(marker); err == nil {
 			t.Fatal("the marker exists before the plan was accepted")
 		}
@@ -1100,9 +1104,9 @@ func TestE2E(t *testing.T) {
 	t.Run("dashboard: secrets checked with a viewer token, then quit cleanly", func(t *testing.T) {
 		e.t = t
 		s := e.startUI([]string{"STUB_ALLOW_BATCH_MASTER=1"}, "secrets")
-		s.waitScreen("2 Secrets", "These items have not been checked yet", "NEWT_SECRET")
+		s.waitScreen("2 Secrets", "Not checked yet. Press c", "NEWT_SECRET")
 		s.keys("c")
-		s.waitScreen("Log in to Proton Pass", "It prints a link")
+		s.waitScreen("Log in to Proton Pass", "Open the link it prints")
 		s.keys("t")
 		s.waitScreen("Proton Pass viewer token", "pass-cli pat create")
 		s.keys(e2eViewer, "enter")
@@ -1136,16 +1140,16 @@ func TestE2E(t *testing.T) {
 	t.Run("dashboard: browser login, Ctrl-C cancels only the login, then a value is saved", func(t *testing.T) {
 		e.t = t
 		s := e.startUI([]string{"STUB_ALLOW_BATCH_MASTER=1"}, "secrets")
-		s.waitScreen("2 Secrets", "These items have not been checked yet")
+		s.waitScreen("2 Secrets", "Not checked yet. Press c")
 		s.keys("c")
-		s.waitScreen("Log in to Proton Pass", "It prints a link")
+		s.waitScreen("Log in to Proton Pass", "Open the link it prints")
 		s.keys("enter")
 		s.waitScreen("https://account.example.invalid/desktop/login", "Enter Pass extra password:")
 		for !s.echoOff() {
 			time.Sleep(10 * time.Millisecond)
 		}
 		s.master.Write([]byte{3})
-		s.waitScreen("The login was cancelled")
+		s.waitScreen("Login cancelled")
 		s.keys("enter")
 		s.waitScreen("Enter Pass extra password:")
 		for !s.echoOff() {

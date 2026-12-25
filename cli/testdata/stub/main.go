@@ -510,7 +510,7 @@ func inContainer(c ct, id, inner string) int {
 	case inner == "install -d -m 0700 -o root -g root /var/lib/secrets":
 		os.MkdirAll(ctfs(id, "/var/lib/secrets"), 0o700)
 	case strings.HasPrefix(inner, "nixos-rebuild switch --flake "):
-		ref := strings.Trim(strings.TrimPrefix(inner, "nixos-rebuild switch --flake "), "'")
+		ref := strings.Trim(strings.TrimSuffix(strings.TrimPrefix(inner, "nixos-rebuild switch --flake "), " 2>&1"), "'")
 		os.WriteFile(ctfs(id, "/rebuilt-from"), []byte(ref), 0o600)
 		fmt.Printf("stub: building the system configuration %s...\n", ref)
 		// STUB_REBUILD_LINES=n: a rebuild that prints n lines, one every

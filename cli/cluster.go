@@ -389,9 +389,9 @@ func (c *Cluster) who(node string) string {
 
 // loginWhy: the sentence shown before ssh takes the terminal.
 func (c *Cluster) loginWhy(node string) string {
-	return fmt.Sprintf("ssh will now log in to %s as %s. If it asks for a password, that is root's password on %s, typed into ssh itself: nixlxc never sees or stores it. "+
-		"If ssh asks whether to trust the host key, compare the fingerprint with the node's own (Proxmox web UI, the node, Shell: ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub) before you answer yes. "+
-		"To stop being asked for the password, add your SSH public key to /root/.ssh/authorized_keys on one Proxmox node (the cluster shares that file).",
+	return fmt.Sprintf("ssh will now log in to %s as %s. If it asks for a password, that is root's on %s; nixlxc never sees it. "+
+		"If it asks about the host key, compare the fingerprint with the node's own (Proxmox web UI, the node, Shell: ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub) before you answer yes. "+
+		"To stop being asked, add your SSH public key to /root/.ssh/authorized_keys on one node.",
 		c.nodeLabel(node), c.who(node), c.nodeLabel(node))
 }
 
@@ -406,7 +406,7 @@ func (c *Cluster) loginNeeded(node, stderr string) *state.LoginNeeded {
 		strings.Contains(stderr, "authenticity of host"):
 		return &state.LoginNeeded{Node: label, Reason: fmt.Sprintf("This machine doesn't know %s's SSH host key yet. Connect once to compare its fingerprint and accept it.", label)}
 	case strings.Contains(stderr, "Permission denied"):
-		return &state.LoginNeeded{Node: label, Reason: fmt.Sprintf("%s needs a login: no SSH key was accepted, so ssh has to ask for root's password.", label)}
+		return &state.LoginNeeded{Node: label, Reason: fmt.Sprintf("%s needs a login: no SSH key was accepted, so ssh asks for root's password.", label)}
 	}
 	return nil
 }

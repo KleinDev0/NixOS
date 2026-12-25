@@ -100,7 +100,7 @@ func (m *model) serviceLines(h state.HostSpec, w int) []string {
 	e := m.services[h.Name]
 	have := e != nil && e.src.have
 	if h.Tailnet {
-		t := "leads nowhere. Press e to choose the port it opens."
+		t := "leads nowhere. Press e to set it."
 		lv := lvUnknown
 		if h.WebPort != "" {
 			t, lv = "leads to port "+h.WebPort, lvGood
@@ -254,20 +254,20 @@ func (hm *hostModal) view(m *model, w int) (string, []string, []hint) {
 		var ps []string
 		for _, p := range e.hs.Ports {
 			if p.Proto == "tcp" && p.Reach != state.ReachInside && p.Port != 22 {
-				ps = append(ps, fmt.Sprintf("%d %s", p.Port, portName(p)))
+				ps = append(ps, wrapIndent("  "+th.fit(strconv.Itoa(p.Port), 7), portName(p), w)...)
 			}
 		}
 		if len(ps) > 0 {
-			l = append(l, wrapIndent(th.bold.Render("Listening now: "), strings.Join(ps, ", "), w)...)
-			l = append(l, "")
+			l = append(l, th.bold.Render("Listening now"))
+			l = append(append(l, ps...), "")
 		}
 	}
-	for _, s := range wrapLines("Saved in hosts/"+hm.h.Name+"/container.conf and committed. The repo is public, so don't use a name that says who you are. The container only changes when you update it.", w) {
-		l = append(l, th.dim.Render(s))
-	}
 	if hm.saving {
-		l = append(l, "", th.mark(lvBusy, "Saving.", m.frame))
+		l = append(l, th.mark(lvBusy, "Saving.", m.frame))
 		return "Settings of " + hm.h.Name, l, nil
+	}
+	if len(hm.errs) == 0 {
+		l = l[:len(l)-1]
 	}
 	for _, e := range hm.errs {
 		l = append(l, wrapIndent(th.glyph(lvBad, 0)+" ", th.bad.Render(e), w)...)
@@ -346,7 +346,7 @@ func (m *model) onHostSaved(msg hostSavedMsg) tea.Cmd {
 	name := h.Name
 	m.pushModal(&confirmModal{
 		title: "Update " + name + " now?",
-		text:  text + "\n\nThe container doesn't have this yet: " + strings.Join(m.waiting(h), ", ") + ". Updating backs it up first and then switches it over. You see the plan before anything happens.",
+		text:  text + "\n\nNot on the container yet: " + strings.Join(m.waiting(h), ", ") + ". Updating backs it up first.",
 		yes:   "show the update",
 		no:    "later",
 		onYes: func(m *model) tea.Cmd { return m.planUpdate(name) },

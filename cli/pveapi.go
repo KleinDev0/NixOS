@@ -386,14 +386,14 @@ func (a *pveAPI) statusError(resp *http.Response, path string) error {
 	}
 	switch resp.StatusCode {
 	case http.StatusUnauthorized:
-		return a.fail(state.APIUnauthorized, "The Proxmox API at %s rejected the token %s.%s The token is wrong, was deleted or has expired, or its user is disabled or has expired. "+
+		return a.fail(state.APIUnauthorized, "The Proxmox API at %s rejected the token %s.%s It is wrong, deleted or expired, or its user is disabled. "+
 			"Check it under Datacenter, Permissions, API Tokens; if it is gone or expired, create a new one (see the API token help) and save its secret in Settings.", a.base, a.tokenID, said)
 	case http.StatusForbidden:
 		return a.fail(state.APIForbidden, "The token %s is not allowed to read %s.%s "+
-			"Grant the role from the API token help (VM.Audit on /vms) to both the user and the token: with privilege separation, the token only gets what both have.", a.tokenID, path, said)
+			"Grant the role from the API token help (VM.Audit on /vms) to both the user and the token.", a.tokenID, path, said)
 	}
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-		return a.fail(state.APIFailed, "The server at %s answered with a redirect, which nixlxc does not follow, so the token went nowhere else. Check that the address is the node's API itself (https://<node>:8006).", a.base)
+		return a.fail(state.APIFailed, "The server at %s answered with a redirect, which nixlxc does not follow. Check that the address is the node's API itself (https://<node>:8006).", a.base)
 	}
 	return a.fail(state.APIFailed, "The Proxmox API at %s answered GET %s with %d.%s", a.base, path, resp.StatusCode, said)
 }
@@ -404,7 +404,7 @@ func (a *pveAPI) transportError(err error) error {
 	if errors.As(err, &pm) {
 		return a.fail(state.APIFingerprintMismatch, "WARNING: the TLS certificate of %s does NOT match the pinned fingerprint, so nixlxc sent nothing to it, not even the token. "+
 			"Pinned: %s. Presented: %s. "+
-			"Either the node's certificate was reissued (renewed, replaced, or the address now points at another node), or something between this machine and the node is intercepting the connection. "+
+			"Either the certificate was reissued, or something is intercepting the connection. "+
 			"Check on the node itself before pinning anything new: Proxmox web UI, the node, System, Certificates, or the openssl command in the API token help. "+
 			"Pin the new fingerprint only if it matches what the node shows.", a.base, a.pin, pm.got)
 	}
@@ -422,11 +422,11 @@ func (a *pveAPI) transportError(err error) error {
 	}
 	var ne net.Error
 	if errors.As(err, &ne) && ne.Timeout() {
-		return a.fail(state.APIUnreachable, "The Proxmox API at %s did not answer in time. Check that the node is up, that the address and port (normally 8006) are right, and that this machine can reach it.", a.base)
+		return a.fail(state.APIUnreachable, "The Proxmox API at %s did not answer in time. Check that the node is up and that the address and port (normally 8006) are right.", a.base)
 	}
 	var oe *net.OpError
 	if errors.As(err, &oe) || errors.Is(err, io.EOF) {
-		return a.fail(state.APIUnreachable, "Can't connect to the Proxmox API at %s (%s). Check that the node is up, that the address and port (normally 8006) are right, and that this machine can reach it.", a.base, printable(lastLine(oe2s(oe, err))))
+		return a.fail(state.APIUnreachable, "Can't connect to the Proxmox API at %s (%s). Check that the node is up and that the address and port (normally 8006) are right.", a.base, printable(lastLine(oe2s(oe, err))))
 	}
 	return a.fail(state.APIUnreachable, "Can't connect to the Proxmox API at %s. Check that the node is up and that the address and port (normally 8006) are right.", a.base)
 }
@@ -482,8 +482,8 @@ func (a *pveAPI) checkPrivileges(ctx context.Context) (note string, err error) {
 	if some > 0 {
 		return fmt.Sprintf("The token %s may only see %d single guests, not all of /vms, so a container it can't see shows as not deployed. Grant VM.Audit on /vms instead (see the API token help).", a.tokenID, some), nil
 	}
-	return "", a.fail(state.APIForbidden, "The token %s has no VM.Audit privilege on /vms, so Proxmox would list no containers at all and every host would look undeployed. "+
-		"Grant the role from the API token help (VM.Audit on /vms) to both the user and the token: with privilege separation, the token only gets what both have.", a.tokenID)
+	return "", a.fail(state.APIForbidden, "The token %s has no VM.Audit privilege on /vms, so every host would look undeployed. "+
+		"Grant the role from the API token help (VM.Audit on /vms) to both the user and the token.", a.tokenID)
 }
 
 func hasPriv(data []byte, path, priv string) bool {
@@ -537,7 +537,7 @@ func (a *pveAPI) entryNode(ctx context.Context, nodesData []byte, pveHost string
 			return n.Name, ""
 		}
 	}
-	return "", "The API doesn't say which node answered (its certificate matches no node's, for example behind a proxy), so no node is marked as the entry node."
+	return "", "The API doesn't say which node answered, so no node is marked as the entry node."
 }
 
 // --- probe --------------------------------------------------------------------
@@ -607,7 +607,7 @@ func probeAPI(ctx context.Context, cfg *Config) state.APIProbe {
 	u, _ := url.Parse(p.URL)
 	chain, err := captureCert(ctx, p.URL)
 	if err != nil {
-		p.Problem = fmt.Sprintf("Can't open a TLS connection to %s. Check that the node is up, that the address and port (normally 8006) are right, and that this machine can reach it.", p.URL)
+		p.Problem = fmt.Sprintf("Can't open a TLS connection to %s. Check that the node is up and that the address and port (normally 8006) are right.", p.URL)
 		return p
 	}
 	leaf := chain[0]
@@ -618,7 +618,7 @@ func probeAPI(ctx context.Context, cfg *Config) state.APIProbe {
 		p.Pinned = true
 	case cfg.APIFingerprint != "":
 		p.Problem = fmt.Sprintf("WARNING: the certificate %s presents does NOT match the pinned fingerprint, so the token was not sent. "+
-			"Either the certificate was reissued, or something between this machine and the node is intercepting the connection. "+
+			"Either the certificate was reissued, or something is intercepting the connection. "+
 			"Compare the fingerprint shown here with the one on the node itself before pinning it.", p.URL)
 		return p
 	case systemTrusts(chain, u.Hostname()):

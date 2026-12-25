@@ -70,7 +70,7 @@ func (m *model) nodeCell(a *state.NASApp, n state.Node) (cell, string) {
 		return cell{lvUnknown, "not checked"}, "Not checked yet."
 	}
 	if !n.Online {
-		return cell{lvUnknown, "offline"}, "The node is offline, so it was not checked."
+		return cell{lvUnknown, "offline"}, "The node is offline."
 	}
 	ns := nodeState(a, n.Name)
 	if ns == nil {
@@ -78,7 +78,7 @@ func (m *model) nodeCell(a *state.NASApp, n state.Node) (cell, string) {
 	}
 	if !ns.Checked {
 		if ns.NeedsLogin {
-			return cell{lvWarn, "login"}, "Needs a login before it can be checked. Press c to log in to " + n.Name + "."
+			return cell{lvWarn, "login"}, "Press c to log in to " + n.Name + "."
 		}
 		p := ns.Problem
 		if p == "" {
@@ -107,13 +107,13 @@ func (m *model) nodeCell(a *state.NASApp, n state.Node) (cell, string) {
 	}
 	switch {
 	case ns.Unit == state.UnitMissing && ns.Mounted:
-		return cell{lvBad, "no unit"}, say(np+" is mounted, but not by a mount unit, so it does not come back after a reboot.", "Applying installs the unit.")
+		return cell{lvBad, "no unit"}, say(np+" is mounted without a mount unit, so a reboot loses it.", "Applying installs the unit.")
 	case ns.Unit == state.UnitMissing:
 		return cell{lvBad, "no unit"}, say("No mount unit is installed for "+np+".", "Applying installs it.")
 	case ns.Unit == state.UnitStale && ns.Mounted:
-		return cell{lvWarn, "old unit"}, say("Mounted, but the mount unit was written for other settings than the current ones.", "Applying rewrites it.")
+		return cell{lvWarn, "old unit"}, say("Mounted, but the mount unit is out of date.", "Applying rewrites it.")
 	case ns.Unit == state.UnitStale:
-		return cell{lvBad, "old unit"}, say("The mount unit was written for other settings and nothing is mounted.", "Applying rewrites it.")
+		return cell{lvBad, "old unit"}, say("The mount unit is out of date and nothing is mounted.", "Applying rewrites it.")
 	case !ns.Mounted:
 		return cell{lvBad, "unmounted"}, say("The mount unit is installed but "+np+" is not mounted.", "Applying mounts it.")
 	case !ns.SourceMatches:
@@ -121,11 +121,11 @@ func (m *model) nodeCell(a *state.NASApp, n state.Node) (cell, string) {
 		if src == "" {
 			src = "something else"
 		}
-		return cell{lvWarn, "wrong source"}, say("Mounted from "+src+", which is not the export the settings name ("+a.Export+").", "Applying remounts it.")
+		return cell{lvWarn, "wrong source"}, say("Mounted from "+src+" instead of "+a.Export+".", "Applying remounts it.")
 	case ns.Marker == state.No:
-		return cell{lvWarn, "no marker"}, say("Mounted, but the .nas marker is not at its root, so containers will refuse to use it.", "Applying creates the marker.")
+		return cell{lvWarn, "no marker"}, say("Mounted, but the .nas marker is missing, so containers won't use it.", "Applying creates the marker.")
 	case ns.Marker == state.Unknown:
-		return cell{lvWarn, "marker?"}, say("Mounted, but whether the .nas marker is there could not be told.", "")
+		return cell{lvWarn, "marker?"}, say("Mounted, but the .nas marker could not be checked.", "")
 	}
 	return cell{lvGood, "mounted"}, say("Mounted at "+np+" from "+ns.Source+", with its marker.", "")
 }
@@ -141,11 +141,11 @@ func (m *model) exportCell(a *state.NASApp) (cell, string) {
 	case state.Yes:
 		return cell{lvGood, "exported"}, "The NAS exports " + a.Export + "."
 	case state.No:
-		return cell{lvBad, "not exported"}, "The NAS does not list " + a.Export + " as an export. Create the dataset and share it over NFS on the NAS, or change the path with e."
+		return cell{lvBad, "not exported"}, "The NAS does not export " + a.Export + ". Share it over NFS there, or change the path with e."
 	}
 	why := m.nas.ExportsNote
 	if why == "" {
-		why = "Whether the NAS exports it could not be told."
+		why = "The export list could not be read."
 	}
 	return cell{lvUnknown, "unknown"}, why
 }
@@ -191,7 +191,7 @@ func (m *model) attachCell(u state.NASUse) (cell, string) {
 		case state.Yes:
 			return cell{lvGood, u.Host}, fmt.Sprintf("%s: the container has it at %s (%s).", u.Host, u.Path, mode)
 		case state.No:
-			return cell{lvBad, u.Host}, fmt.Sprintf("%s: the container does not have the mount point %s. Deploying %s again adds it.", u.Host, u.Path, u.Host)
+			return cell{lvBad, u.Host}, fmt.Sprintf("%s: %s is not on the container yet. Update %s to add it.", u.Host, u.Path, u.Host)
 		}
 	}
 	return cell{lvUnknown, u.Host}, u.Host + ": not known."
@@ -232,16 +232,16 @@ func (t *nasTab) view(m *model, w, h int) []string {
 	var out []string
 	switch {
 	case !m.configured():
-		out = append(out, wrapIndent(th.glyph(lvUnknown, 0)+" ", "Not checked: there are no settings yet. Fill in the NAS address on the Settings tab.", w)...)
+		out = append(out, wrapIndent(th.glyph(lvUnknown, 0)+" ", "Not checked: no settings yet. Fill them in on the Settings tab.", w)...)
 	case m.nasSrc.loading && !m.nasSrc.have:
-		out = append(out, th.mark(lvBusy, "Checking the NAS and every node. This only reads.", m.frame))
+		out = append(out, th.mark(lvBusy, "Checking the NAS and every node.", m.frame))
 	case m.nasSrc.login != nil && !m.nasSrc.loading:
 		out = append(out, wrapIndent(th.glyph(lvWarn, 0)+" ", th.warn.Render(m.nasSrc.login.Reason+" Press c to log in."), w)...)
 	case m.nasSrc.err != nil:
 		s := "The NAS check failed: " + errText(m.nasSrc.err) + " Press r to try again."
 		out = append(out, wrapIndent(th.glyph(lvBad, 0)+" ", th.bad.Render(s), w)...)
 	case m.nasSrc.have && !m.nas.Configured:
-		out = append(out, wrapIndent(th.glyph(lvWarn, 0)+" ", th.warn.Render("No NAS address or base path is set. Set them on the Settings tab."), w)...)
+		out = append(out, wrapIndent(th.glyph(lvWarn, 0)+" ", th.warn.Render("Set the NAS address and base path on the Settings tab."), w)...)
 	case m.nasSrc.have:
 		s := th.bold.Render("NAS ") + m.nas.Server
 		if m.nas.ExportsNote != "" {
@@ -438,7 +438,7 @@ func (t *nasTab) key(m *model, k tea.KeyPressMsg) tea.Cmd {
 		return nil
 	}
 	if !m.configured() {
-		m.setFlash(lvUnknown, "There are no settings yet. Fill them in on the Settings tab first.")
+		m.setFlash(lvUnknown, "No settings yet. Fill them in on the Settings tab first.")
 		return nil
 	}
 	switch k.String() {
@@ -463,7 +463,7 @@ func (t *nasTab) key(m *model, k tea.KeyPressMsg) tea.Cmd {
 		im := &inputModal{
 			title: "Export path for " + app,
 			intro: "The path on the NAS that " + app + " is exported from. The default is " + def + ".",
-			help:  "This only changes your local settings. The nodes are not touched until you apply it with a, and you see the plan first.",
+			help:  "The nodes don't change until you apply it with a.",
 			field: state.FieldNASPathPrefix + app,
 			in:    lineInput{buf: []rune(cur)},
 			tag:   "nas:" + app,

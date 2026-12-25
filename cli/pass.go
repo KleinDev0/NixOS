@@ -30,13 +30,12 @@ type PassSession struct {
 }
 
 // webLoginHelp: what logging in with the browser does.
-const webLoginHelp = `pass-cli prints a link. Open it in your browser and log in to Proton. If your
-account has an extra password, pass-cli then asks for it in this terminal.
-There is nothing to create first.
+const webLoginHelp = `Open the link pass-cli prints and log in to Proton. If it asks for your extra
+password, type it in this terminal.
 
 This login can read and change everything in your Proton Pass account, not only
-the '` + passVault + `' vault. nixlxc uses it only for the items its templates name, keeps
-the session in memory-backed storage, and logs out and wipes it when it exits.`
+the '` + passVault + `' vault. nixlxc uses it only for the items its templates name, and
+logs out when it exits.`
 
 // tokenHelp: how to get a token with that role, shown right before the
 // token is asked for. Commands from the pass-cli docs ("pat create", "pat
@@ -47,14 +46,11 @@ func tokenHelp(role string) string {
 		name, expiry, use = "secrets-editor", "1h", "writes vault items (filling in or changing secrets)"
 	}
 	return fmt.Sprintf(`
-  An access token is the narrower alternative to logging in with the browser:
-  it reaches the '%s' vault and nothing else. This needs one with the
+  An access token reaches only the '%s' vault. This needs one with the
   %s role. It %s.
-  The viewer role is enough to check secrets, deploy and rotate; only writing
-  values takes the editor role.
 
   Already have one? Paste it below (it starts with "pst_"). Tokens are shown only
-  once at creation, so it's wherever you saved it. Not in the '%s' vault itself.
+  once, when they are created.
 
   No token yet, or it expired? In another terminal, logged in to pass-cli as
   yourself (pass-cli login):
@@ -65,10 +61,8 @@ func tokenHelp(role string) string {
 
   Expiry options: 1h 1d 1w 1m 3m 6m 1y. To extend an existing token:
   pass-cli pat renew --help (the old token value stops working).
-  nixlxc keeps the session only in memory-backed storage while it runs, and
-  logs out and wipes it when it exits.
 
-`, passVault, strings.ToUpper(role), use, passVault, name, expiry, name, passVault, role)
+`, passVault, strings.ToUpper(role), use, name, expiry, name, passVault, role)
 }
 
 func (p *PassSession) env() []string {

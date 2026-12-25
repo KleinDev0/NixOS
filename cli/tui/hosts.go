@@ -250,7 +250,7 @@ func (m *model) nodesStrip(w int) []string {
 	if !m.clusterSrc.have {
 		c := m.clusterPending()
 		text := map[string]string{
-			"no settings":  "not read: there are no settings yet. Fill them in on the Settings tab.",
+			"no settings":  "not read: no settings yet. Fill them in on the Settings tab.",
 			"reading":      "reading the cluster.",
 			"login needed": "",
 			"unknown":      "could not be read.",
@@ -402,9 +402,9 @@ func (t *hostsTab) detailLines(m *model, h state.HostSpec, w int) []string {
 		l = append(l, m.kv("Container", m.cellStr(cc), w)...)
 	case hs.Conflict != "":
 		l = append(l, m.kv("Container", th.mark(lvBad, hs.Conflict, 0), w)...)
-		l = append(l, m.kv("", "Nothing can be done with this host until only one container has its name. Remove or rename the others in Proxmox.", w)...)
+		l = append(l, m.kv("", "Remove or rename the others in Proxmox.", w)...)
 	case !hs.Deployed:
-		l = append(l, m.kv("Container", th.mark(lvWarn, "Not deployed yet. Press d to deploy it, or space to select several hosts first.", 0), w)...)
+		l = append(l, m.kv("Container", th.mark(lvWarn, "Not deployed. Press d to deploy it.", 0), w)...)
 	default:
 		l = append(l, m.kv("Container", th.mark(cc.l, fmt.Sprintf("%s on %s, %s", hs.VMID, hs.Node, hs.Status), 0), w)...)
 	}
@@ -427,10 +427,10 @@ func (t *hostsTab) detailLines(m *model, h state.HostSpec, w int) []string {
 		case e.st.Joined == state.Yes && e.st.Name != "":
 			s := "Joined as " + strings.TrimSuffix(e.st.Name, ".") + "."
 			if first, _, _ := strings.Cut(e.st.Name, "."); h.Tailnet && first != h.TailnetName && len(m.waiting(h)) == 0 {
-				s += " It is set to be " + h.TailnetName + ": another machine may have that name, or it was renamed on the Headscale server."
+				s += " Should be " + h.TailnetName + ": the name may be taken, or set by hand on Headscale."
 			}
 			if !h.Tailnet {
-				s += " It is set to stay off, but stays joined until it is logged out."
+				s += " Set to stay off, but joined until it is logged out."
 			}
 			tl = th.mark(lvGood, s, 0)
 		case !h.Tailnet:
@@ -443,9 +443,9 @@ func (t *hostsTab) detailLines(m *model, h state.HostSpec, w int) []string {
 			tl = th.mark(lvBad, s, 0)
 		}
 	} else if hs != nil && hs.Deployed && hs.Status != "running" {
-		tl = th.mark(lvUnknown, "Not checked, because the container is not running.", 0)
+		tl = th.mark(lvUnknown, "Not checked: the container is not running.", 0)
 	} else if hs != nil && !hs.Deployed {
-		tl = th.mark(lvUnknown, "Joins when it is deployed. Press t to leave it out.", 0)
+		tl = th.mark(lvUnknown, "Joins when deployed.", 0)
 		if !h.Tailnet {
 			tl = th.mark(lvUnknown, tailnetOff(h), 0)
 		}
@@ -455,7 +455,7 @@ func (t *hostsTab) detailLines(m *model, h state.HostSpec, w int) []string {
 
 	l = append(l, "")
 	if len(h.NAS) == 0 {
-		l = append(l, th.dim.Render("This host mounts nothing from the NAS."))
+		l = append(l, th.dim.Render("No NAS mounts."))
 	} else {
 		l = append(l, th.bold.Render("NAS mounts"))
 		for _, u := range h.NAS {
@@ -477,7 +477,7 @@ func (t *hostsTab) detailLines(m *model, h state.HostSpec, w int) []string {
 			case att == state.Yes:
 				c = cell{lvGood, desc + ": attached."}
 			case att == state.No:
-				c = cell{lvBad, desc + ": the container does not have this mount point. Press u to update it, which adds it."}
+				c = cell{lvBad, desc + ": not on the container yet. Press u to add it."}
 			case hs != nil && !hs.Deployed:
 				c = cell{lvUnknown, desc + ": attached when deployed."}
 			default:
@@ -490,7 +490,7 @@ func (t *hostsTab) detailLines(m *model, h state.HostSpec, w int) []string {
 	l = append(l, "")
 	items := m.itemsFor(h.Name)
 	if len(items) == 0 {
-		l = append(l, th.dim.Render("This host reads no Proton Pass items."))
+		l = append(l, th.dim.Render("No secrets."))
 	} else {
 		head := "Secrets"
 		if !m.audit.have {
@@ -511,9 +511,9 @@ func (t *hostsTab) detailLines(m *model, h state.HostSpec, w int) []string {
 
 // tailnetOff: what it means that a host is left out.
 func tailnetOff(h state.HostSpec) string {
-	s := "Off: it is left out of the tailnet. Press t to include it."
+	s := "Off. Press t to include it."
 	if h.TailnetOnly {
-		s += " Its service only listens on the tailnet, so nothing can use it now."
+		s += " Its service only listens on the tailnet, so it is unreachable."
 	}
 	return s
 }
@@ -627,11 +627,11 @@ func (t *hostsTab) key(m *model, k tea.KeyPressMsg) tea.Cmd {
 	switch k.String() {
 	case "space":
 		if st == nil {
-			m.setFlash(lvUnknown, "Wait until the cluster has been read before selecting hosts.")
+			m.setFlash(lvUnknown, "The cluster has not been read yet.")
 			return nil
 		}
 		if st.Deployed || st.Conflict != "" {
-			m.setFlash(lvUnknown, h.Name+" is already deployed. Only hosts that are not deployed can be selected; press u to update this one.")
+			m.setFlash(lvUnknown, h.Name+" is already deployed. Press u to update it.")
 			return nil
 		}
 		t.selected[h.Name] = !t.selected[h.Name]

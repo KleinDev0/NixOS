@@ -243,7 +243,7 @@ func (c *termCommand) Run() error {
 			w = 80
 		}
 		text := wrapLines("nixlxc: "+c.why, w-1)
-		text = append(text, wrapLines("Whatever is typed next goes to "+progName(c.cmd)+", not to nixlxc. The dashboard comes back when it finishes.", w-1)...)
+		text = append(text, wrapLines("What you type next goes to "+progName(c.cmd)+", not to nixlxc.", w-1)...)
 		fmt.Fprintf(c.out, "\r\n%s\r\n\r\n", strings.Join(text, "\r\n"))
 	}
 	return c.cmd.Run()

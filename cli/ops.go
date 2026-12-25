@@ -24,7 +24,7 @@ func unitsForService(svc string) []string {
 // verify the admin key.
 func (b *backend) PlanRotate(ctx context.Context, host string) (state.Plan, error) {
 	p := state.Plan{Title: "Send " + host + "'s secrets again",
-		Summary: "Reads the secrets from Proton Pass, replaces the files in the container and restarts the services that read them. Safe to repeat."}
+		Summary: "Replaces the container's secrets with those in Proton Pass and restarts the services that read them."}
 	if err := b.repo.ValidateHost(host); err != nil {
 		return p, err
 	}
@@ -135,7 +135,7 @@ func (a *App) cmdStatus(args []string) error {
 	if errors.As(err, &ae) {
 		// The API is configured and failed. There is no fallback to SSH;
 		// say what is wrong, and how to get a working token.
-		fmt.Fprintf(os.Stderr, "\n%s\n", wrap("The cluster view is read through the Proxmox API (an API token is set in the settings), and that failed. nixlxc does not fall back to SSH for it. To read it over SSH instead, remove the PVE_API_TOKEN_ID and PVE_API_TOKEN_SECRET lines from "+settingsPathForMsg()+".", "  ", 76))
+		fmt.Fprintf(os.Stderr, "\n%s\n", wrap("The cluster could not be read through the Proxmox API. To read it over SSH instead, remove the PVE_API_TOKEN_ID and PVE_API_TOKEN_SECRET lines from "+settingsPathForMsg()+".", "  ", 76))
 		if ae.Kind == state.APIUnauthorized || ae.Kind == state.APIForbidden || ae.Kind == state.APIUntrusted {
 			fmt.Fprintf(os.Stderr, "\n  For how to create the token and pin the certificate, run: nixlxc help api\n")
 		}
@@ -243,7 +243,7 @@ func indent(s, pre string) string {
 // warnUnusedNASPaths: overrides for apps no host uses are kept, but said.
 func warnUnusedNASPaths(cfg *Config, apps []string) {
 	for _, k := range cfg.unusedNASPaths(apps) {
-		warnf("%s in your settings is for an app no host uses (NAS apps: %s). It's ignored; remove it in Settings if it's stale", k, strings.Join(apps, " "))
+		warnf("%s in your settings is for an app no host uses (NAS apps: %s), so it's ignored", k, strings.Join(apps, " "))
 	}
 }
 
@@ -255,7 +255,7 @@ func warnUnusedNASPaths(cfg *Config, apps []string) {
 // network and secrets are left alone.
 func (b *backend) PlanUpdate(ctx context.Context, host string) (state.Plan, error) {
 	p := state.Plan{Title: "Update " + host,
-		Summary: "Switches the container to the configuration in this repo and adds missing mount points. The container keeps running; only services that changed are restarted. Its data and secrets stay as they are. Safe to repeat."}
+		Summary: "Switches the container to this repo's configuration and adds missing mount points. Only services that changed are restarted. Data and secrets stay as they are."}
 	if err := b.repo.ValidateHost(host); err != nil {
 		return p, err
 	}
@@ -285,9 +285,9 @@ func (b *backend) PlanUpdate(ctx context.Context, host string) (state.Plan, erro
 	}
 	if store != nil {
 		p.Steps = append(p.Steps, state.PlanStep{Target: host, Action: "Back up the container",
-			Detail: fmt.Sprintf("To %s on %s (%d GB free), without stopping it. The NAS folders are not in it. The newest %d of these are kept; restore one in Proxmox under Backup.", store.name, ct.Node, store.free/1e9, backupsKept)})
+			Detail: fmt.Sprintf("To %s on %s (%d GB free), without the NAS folders. The newest %d are kept; restore one in Proxmox under Backup.", store.name, ct.Node, store.free/1e9, backupsKept)})
 	} else {
-		p.Warnings = append(p.Warnings, "No storage on "+ct.Node+" takes backups, so none is made first. To get one, allow the content type Backup on a storage in Proxmox (Datacenter, Storage).")
+		p.Warnings = append(p.Warnings, "No storage on "+ct.Node+" takes backups, so none is made. To get one, allow the content type Backup on a storage in Proxmox (Datacenter, Storage).")
 	}
 	out, err := cl.ctConfigJSON(ctx, ct.Node, ct.VMID)
 	if err != nil {
@@ -320,7 +320,7 @@ func (b *backend) PlanUpdate(ctx context.Context, host string) (state.Plan, erro
 	}
 	p.Blockers = append(p.Blockers, nas...)
 	if len(set) > 0 {
-		p.Steps = append(p.Steps, state.PlanStep{Target: host, Action: "Restart the container", Detail: "A new mount only appears after a restart. Its services are down for a moment."})
+		p.Steps = append(p.Steps, state.PlanStep{Target: host, Action: "Restart the container", Detail: "Needed for a new mount. Its services are down for a moment."})
 	}
 	src, err := decideRebuildSource(ctx, b.repo, []string{host})
 	if err != nil {
@@ -381,7 +381,7 @@ func rebuildCT(r *Repo, cl *Cluster, src rebuildSource, host, vmid string) error
 	}
 	ref := src.flakeBase + "#" + host
 	logf("%s: nixos-rebuild switch --flake %s (this can take a while)", host, ref)
-	if err := cl.ctExec(vmid, "nixos-rebuild switch --flake "+shq(ref), cmdOpts{stdout: rawOut()}); err != nil {
+	if err := cl.ctExec(vmid, "nixos-rebuild switch --flake "+shq(ref)+" 2>&1", cmdOpts{stdout: rawOut()}); err != nil {
 		return err
 	}
 	// The new host name only counts after a restart otherwise: until then the

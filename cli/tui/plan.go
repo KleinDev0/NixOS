@@ -69,7 +69,7 @@ func (m *model) onPlan(msg planMsg) tea.Cmd {
 			node := ln.Node
 			m.pushModal(&confirmModal{
 				title: "A login is needed first",
-				text:  ln.Reason + "\n\nLog in now? ssh asks for the password on this terminal, and then the plan is worked out again.",
+				text:  ln.Reason + "\n\nLog in now?",
 				yes:   "log in to " + nodeLabel(node),
 				no:    "not now",
 				onYes: func(m *model) tea.Cmd {
@@ -130,7 +130,7 @@ func (m *model) planLines(p state.Plan, w int) []string {
 		out = append(out, "")
 	}
 	if len(p.Warnings) > 0 {
-		out = append(out, th.warn.Bold(true).Render("Worth knowing before you accept:"))
+		out = append(out, th.warn.Bold(true).Render("Warnings:"))
 		for _, wn := range p.Warnings {
 			out = append(out, wrapIndent("  "+th.glyph(lvWarn, 0)+" ", wn, w)...)
 		}
@@ -143,13 +143,13 @@ func (m *model) planLines(p state.Plan, w int) []string {
 		out = append(out, "")
 	}
 	if p.Run == nil && len(p.Blockers) == 0 {
-		out = append(out, th.mark(lvGood, "There is nothing to do: everything is already the way this plan would leave it.", 0))
+		out = append(out, th.mark(lvGood, "Nothing to do.", 0))
 		return out
 	}
 	if len(p.Steps) == 0 {
 		return out
 	}
-	out = append(out, th.bold.Render(fmt.Sprintf("What will happen, in order (%d %s):", len(p.Steps), plural(len(p.Steps), "step", "steps"))))
+	out = append(out, th.bold.Render(fmt.Sprintf("Steps (%d):", len(p.Steps))))
 	// Group consecutive steps by target, keeping the plan's order.
 	n := 0
 	last := "\x00"
@@ -186,9 +186,9 @@ func (m *model) reviewView(w, h int) []string {
 	}
 	var hs []hint
 	if r.canRun() {
-		hs = append(hs, hint{"y", "accept this plan and run it"})
+		hs = append(hs, hint{"y", "accept and run"})
 	}
-	hs = append(hs, hint{"esc", "go back without changing anything"}, hint{m.th.arrows() + " pgup pgdn", "scroll"}, hint{"?", "help"})
+	hs = append(hs, hint{"esc", "go back"}, hint{m.th.arrows() + " pgup pgdn", "scroll"}, hint{"?", "help"})
 	foot := m.footerLines(w, hs, 2)
 	title := "Review the plan: " + r.plan.Title
 	out := []string{m.th.trunc(m.th.title.Render(title), w), m.th.hline(w)}
@@ -199,15 +199,15 @@ func (m *model) reviewView(w, h int) []string {
 	var status string
 	switch {
 	case len(r.plan.Blockers) > 0:
-		status = m.th.mark(lvBad, "Nothing can run until the problems above are fixed. Nothing has been changed.", 0)
+		status = m.th.mark(lvBad, "Fix the problems above first. Nothing has changed.", 0)
 	case r.plan.Run == nil:
 		status = m.th.mark(lvGood, "Nothing needs to change.", 0)
 	case !r.vp.AtBottom():
-		status = m.th.mark(lvUnknown, "Nothing has changed yet. There is more below; scroll down to read all of it.", 0)
+		status = m.th.mark(lvUnknown, "Nothing has changed yet. There is more below.", 0)
 	case roleRank(r.plan.NeedsRole) > roleRank(m.b.Session()):
-		status = m.th.mark(lvWarn, "Nothing has changed yet. Running this needs a Proton Pass login; you will be asked for it.", 0)
+		status = m.th.mark(lvWarn, "Nothing has changed yet. You will be asked to log in to Proton Pass.", 0)
 	default:
-		status = m.th.mark(lvUnknown, "Nothing has changed yet. Read the steps, then accept or go back.", 0)
+		status = m.th.mark(lvUnknown, "Nothing has changed yet.", 0)
 	}
 	out = append(out, m.th.trunc(status, w))
 	return append(out, foot...)
@@ -533,7 +533,7 @@ func (m *model) runView(w, h int) []string {
 		case r.err == nil:
 			result = append(result, wrapIndent(th.glyph(lvGood, 0)+" ", th.good.Render("Done. Everything in the plan finished in "+fmtDuration(elapsed)+". The dashboard has been refreshed."), w)...)
 		case errors.Is(r.err, state.ErrCancelled):
-			result = append(result, wrapIndent(th.glyph(lvWarn, 0)+" ", th.warn.Render("Stopped before the end. The stages before it finished and stay done; nothing after it ran."), w)...)
+			result = append(result, wrapIndent(th.glyph(lvWarn, 0)+" ", th.warn.Render("Stopped before the end. Finished stages stay done; nothing after ran."), w)...)
 		default:
 			failed := "the first stage"
 			if len(r.steps) > 0 {
@@ -599,7 +599,7 @@ func (m *model) runKey(k tea.KeyPressMsg) tea.Cmd {
 		}
 		m.pushModal(&confirmModal{
 			title:    "Stop the running plan?",
-			text:     "The stage in progress is interrupted. Stages that already finished are not undone, so something may be left half-made, for example a container that was created but not set up yet. The result says where it stopped.",
+			text:     "Finished stages are not undone, so something may be left half-made, such as a container that isn't set up yet.",
 			yes:      "stop the plan",
 			no:       "keep it running",
 			stopsRun: true,
@@ -647,7 +647,7 @@ func (m *model) runKey(k tea.KeyPressMsg) tea.Cmd {
 func confirmQuit() *confirmModal {
 	return &confirmModal{
 		title:    "A plan is still running",
-		text:     "Quitting now stops it part-way. Stages that already finished are not undone.",
+		text:     "Quitting stops it part-way. Finished stages are not undone.",
 		yes:      "stop the plan and quit",
 		no:       "keep it running",
 		stopsRun: true,

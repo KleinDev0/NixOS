@@ -258,7 +258,7 @@ func TestHostsTable(t *testing.T) {
 	hostIndex(t, h, "music")
 	h.contains("112 on pve1, stopped")
 	h.press("pgdown")
-	h.contains("the container does not have this mount")
+	h.contains("not on the container yet")
 }
 
 func TestHostsWide(t *testing.T) {
@@ -270,11 +270,11 @@ func TestHostsWide(t *testing.T) {
 
 func TestSecretsBeforeAndAfterCheck(t *testing.T) {
 	h := newHarness(t, fakebackend.Options{}, 100, 50, Options{Tab: TabSecrets})
-	h.contains("These items have not been checked yet. Press c to log in", "· not checked", "AUTHKEY")
+	h.contains("Not checked yet. Press c to log in", "· not checked", "AUTHKEY")
 	h.lacks("✓ present", "✗ missing")
 
 	h.press("c")
-	h.contains("Log in to Proton Pass", "It prints a link", "extra password", "t use an access token")
+	h.contains("Log in to Proton Pass", "Open the link it prints", "extra password", "t use an access token")
 	h.press("t")
 	h.contains("Proton Pass viewer token", "pass-cli access-token create --vault Homelab --role viewer")
 	if h.m.audit.have {
@@ -327,7 +327,7 @@ func TestNASLoginFlow(t *testing.T) {
 	h.contains("Logged in to pve2")
 	h.lacks("login needed")
 	h.press("down", "down")
-	h.contains("the .nas marker is not at its root")
+	h.contains("the .nas marker is missing")
 }
 
 func TestEntryLoginNeeded(t *testing.T) {
@@ -354,7 +354,7 @@ func TestPlanWithBlockers(t *testing.T) {
 	if h.m.screen != screenReview {
 		t.Fatal("not on the review screen")
 	}
-	h.contains("Review the plan: Send the secrets to music again", "This plan cannot run", "music is stopped", "esc go back without changing anything")
+	h.contains("Review the plan: Send the secrets to music again", "This plan cannot run", "music is stopped", "esc go back")
 	h.lacks("y accept")
 	h.press("y")
 	if h.m.screen != screenReview || h.m.run != nil {
@@ -372,14 +372,14 @@ func TestDestructiveAndWarnings(t *testing.T) {
 	hostIndex(t, h, "immich")
 	h.press("j")
 	h.contains("Join immich to the tailnet again", "DESTRUCTIVE", "Log out of the tailnet and discard the node key",
-		"1 step deletes or replaces something that cannot be brought back", "Worth knowing before you accept", "y accept this plan")
+		"1 step deletes or replaces something that cannot be brought back", "Warnings:", "y accept and run")
 }
 
 func TestTokenGatesRun(t *testing.T) {
 	h := newHarness(t, fakebackend.Options{}, 100, 30, Options{})
 	hostIndex(t, h, "immich")
 	h.press("s")
-	h.contains("y accept this plan and run it")
+	h.contains("y accept and run")
 	h.press("y")
 	if h.m.run != nil {
 		t.Fatal("the plan started without a session")
@@ -453,7 +453,7 @@ func TestAskDuringRunIsHidden(t *testing.T) {
 	h := newHarness(t, fakebackend.Options{Session: state.Viewer}, 100, 30, Options{})
 	hostIndex(t, h, "paperless")
 	h.press("d", "enter")
-	h.contains("Worth knowing before you accept", "The NAS does not export /mnt/tank/apps/documents")
+	h.contains("Warnings:", "The NAS does not export /mnt/tank/apps/documents")
 	h.press("y")
 	h.contains("Console password for paperless", "leave it empty to keep console login disabled", "Answer (hidden)")
 	h.typeText("Console-Pa55word")
@@ -496,7 +496,7 @@ func TestBrowserLoginThenSave(t *testing.T) {
 	h := newHarness(t, fakebackend.Options{}, 100, 30, Options{Tab: TabSecrets})
 	h.b.LoginErr = state.ErrCancelled
 	h.press("c", "enter")
-	h.contains("The login was cancelled. Press enter to start it again.")
+	h.contains("Login cancelled. Press enter to try again.")
 	h.b.LoginErr = errors.New("pass-cli login did not finish (exit status 1)")
 	h.press("enter")
 	h.contains("Not logged in: pass-cli login did not finish")
@@ -504,7 +504,7 @@ func TestBrowserLoginThenSave(t *testing.T) {
 	if len(h.execs) != 3 {
 		t.Fatalf("the terminal was handed over %d times, want 3", len(h.execs))
 	}
-	h.contains("Checked 12 fields", "Logged in to Proton Pass. This login can read and write.")
+	h.contains("Checked 12 fields", "Logged in to Proton Pass.")
 	h.press("f")
 	h.contains("Set SECRET_KEY")
 	h.press("ctrl+g")
@@ -547,7 +547,7 @@ func TestSecretSavedOneAtATime(t *testing.T) {
 	h.press("enter")
 	h.typeText(secret)
 	h.press("enter")
-	h.contains("SECRET_KEY was not saved: Proton Pass could not be reached.", "press enter to try", "(18 characters)")
+	h.contains("SECRET_KEY was not saved: Proton Pass could not be reached.", "Press enter to", "(18 characters)")
 	h.press("enter")
 	if got := h.calls("SaveSecret"); len(got) != 2 || got[1] != "SaveSecret paperless SECRET_KEY" {
 		t.Fatalf("saves: %v", got)
@@ -601,7 +601,7 @@ func TestSavingInBackground(t *testing.T) {
 	h.press("enter")
 	h.typeText("value-1")
 	first := start("enter")
-	h.contains("Saving it to Proton Pass")
+	h.contains("Saving to Proton Pass")
 	h.press("esc")
 	h.contains("SECRET_KEY is being saved", " saving")
 	h.press("q")
@@ -682,7 +682,7 @@ func TestFirstRun(t *testing.T) {
 	}
 	h.checkGeometry()
 	h.press("1")
-	h.contains("there are no settings yet")
+	h.contains("no settings yet")
 }
 
 func TestHelpOverlay(t *testing.T) {
@@ -822,7 +822,7 @@ func TestAPITokenEntryProbeAndPin(t *testing.T) {
 	settingRow(t, h, state.FieldAPITokenSecret)
 	h.update(tea.WindowSizeMsg{Width: 100, Height: 40})
 	// The help pane carries the backend's instructions in full.
-	h.contains("It is typed", "t test the connection", "h token instructions")
+	h.contains("It is never shown", "t test the connection", "h token instructions")
 	h.press("pgdown", "pgdown")
 	h.contains("VM.Audit privilege on /vms", "pgup and pgdn scroll the details")
 	h.press("enter")
@@ -902,14 +902,14 @@ func TestAPIFingerprintMismatch(t *testing.T) {
 		t.Fatal("p re-pinned a changed certificate")
 	}
 	h.press("esc")
-	h.contains("not pinned with one key")
+	h.contains("Check a changed certificate on the node")
 	h.checkGeometry()
 }
 
 func TestAPIErrorsPointToSettings(t *testing.T) {
 	for _, sc := range []string{"untrusted", "rejected"} {
 		h := newHarness(t, fakebackend.Options{API: sc}, 100, 30, Options{})
-		h.contains("could not be read through the Proxmox API", "press 4", "press t to test the connection")
+		h.contains("could not be read through the Proxmox API", "Settings tab (4)", "press t to test it")
 		h.lacks("WARNING")
 	}
 }
@@ -988,7 +988,7 @@ func TestTailnetSwitch(t *testing.T) {
 	h.contains("✗ not joined", "Press j to join it", "t leave out of the tailnet")
 	before := h.m.hostLevel(h.m.inv.Hosts[h.m.hosts.cur])
 	h.press("t")
-	h.contains("· off", "Off: it is left out of the tailnet. Press t to include it.", "vaultwarden is left out", "t include in the tailnet")
+	h.contains("· off", "Off. Press t to include it.", "vaultwarden is left out", "t include in the tailnet")
 	h.lacks("not joined", "Press j to join it", "j join the tailnet")
 	if c := h.m.tailnetCell(h.m.inv.Hosts[h.m.hosts.cur]); before != lvBad || c.l != lvUnknown {
 		t.Errorf("before %v, tailnet cell after %+v", before, c)
@@ -1010,9 +1010,9 @@ func TestUpdateHost(t *testing.T) {
 	h.contains("Only a deployed container can be updated.")
 	hostIndex(t, h, "music")
 	h.press("pgdown")
-	h.contains("Press u to update it")
+	h.contains("Press u to add it")
 	h.press("u")
-	h.contains("Review the plan: Update music", "y accept this plan")
+	h.contains("Review the plan: Update music", "y accept and run")
 }
 
 func TestPortsAndHostSettings(t *testing.T) {
@@ -1020,7 +1020,7 @@ func TestPortsAndHostSettings(t *testing.T) {
 	hostIndex(t, h, "immich")
 	h.contains("Port 80", "leads nowhere. Press e", "Open ports", "2283/tcp", "Immich server (immich)", "5432/tcp", "inside only", "22/tcp", "tailnet and LAN")
 	h.press("e")
-	h.contains("Settings of immich", "Name on the tailnet", "Listening now: 2283 Immich server (immich)", "Push to GitHub too")
+	h.contains("Settings of immich", "Name on the tailnet", "Listening now", "2283   Immich server (immich)", "Push to GitHub too")
 	// A name that can't be one is refused, and nothing is lost.
 	h.typeText("_x")
 	h.press("enter")

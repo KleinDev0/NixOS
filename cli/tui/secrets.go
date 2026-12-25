@@ -30,13 +30,13 @@ func fieldSentence(s state.FieldState) string {
 	case state.FieldOK:
 		return "It has a value, stored as a hidden field."
 	case state.FieldMissing:
-		return "It has no value. Deploying a host that uses it will fail until it has one."
+		return "No value. Hosts that use it can't be deployed until it has one."
 	case state.FieldPlaceholder:
-		return "It still holds a known placeholder value. That is fine for a first deploy, but replace it with the real value."
+		return "Still a placeholder. Fine for a first deploy; replace it with the real value."
 	case state.FieldNotHidden:
-		return "It has a value, but it is stored in a visible field type in Proton Pass. Enter it again so it is stored as a hidden field."
+		return "Stored in a visible field in Proton Pass. Enter it again to hide it."
 	case state.FieldUnknown:
-		return "It cannot be told, because several items share this title. Remove the extra items in Proton Pass first."
+		return "Unknown: several items share this title. Remove the extras in Proton Pass."
 	}
 	return "Not checked yet."
 }
@@ -135,13 +135,13 @@ func (t *secretsTab) view(m *model, w, h int) []string {
 	sess := m.b.Session()
 	switch {
 	case m.audit.loading:
-		out = append(out, th.mark(lvBusy, "Checking every item in Proton Pass. This only reads.", m.frame))
+		out = append(out, th.mark(lvBusy, "Checking every item in Proton Pass.", m.frame))
 	case m.audit.err != nil:
 		out = append(out, wrapIndent(th.glyph(lvBad, 0)+" ", th.bad.Render("The check failed: "+errText(m.audit.err)+" Press c to try again."), w)...)
 	case sess == state.NoRole && !m.audit.have:
-		out = append(out, wrapIndent(th.glyph(lvUnknown, 0)+" ", "These items have not been checked yet. Press c to log in to Proton Pass and check them. Checking only reads.", w)...)
+		out = append(out, wrapIndent(th.glyph(lvUnknown, 0)+" ", "Not checked yet. Press c to log in to Proton Pass and check.", w)...)
 	case !m.audit.have:
-		out = append(out, th.mark(lvUnknown, "Logged in, but not checked yet. Press c to check every item.", 0))
+		out = append(out, th.mark(lvUnknown, "Not checked yet. Press c to check every item.", 0))
 	default:
 		ok, miss, attn, total := 0, 0, 0, 0
 		for _, it := range m.items {
@@ -237,7 +237,7 @@ func (t *secretsTab) detailLines(m *model, r secRow, w int) []string {
 	switch {
 	case r.stale != "":
 		l = append(l, th.title.Render(r.stale)+th.dim.Render(" in "+where))
-		l = append(l, wrapIndent(th.glyph(lvWarn, 0)+" ", "The item has this field, but the template does not use it. It may be left over from an older version. Remove it in Proton Pass if nothing else needs it.", w)...)
+		l = append(l, wrapIndent(th.glyph(lvWarn, 0)+" ", "The template does not use this field. Remove it in Proton Pass if nothing else needs it.", w)...)
 		return l
 	case r.field >= 0:
 		f := it.Fields[r.field]
@@ -251,7 +251,7 @@ func (t *secretsTab) detailLines(m *model, r secRow, w int) []string {
 			l = append(l, m.kv("Get it", f.GetIt, w)...)
 		}
 		if f.CanGenerate {
-			l = append(l, m.kv("", th.dim.Render("A random value is fine here; nixlxc can generate one."), w)...)
+			l = append(l, m.kv("", th.dim.Render("nixlxc can generate a random value."), w)...)
 		}
 		l = append(l, m.kv("Used by", usedByText(it), w)...)
 	default:
@@ -377,7 +377,7 @@ func (t *secretsTab) key(m *model, k tea.KeyPressMsg) tea.Cmd {
 		}
 	case "f":
 		if !m.audit.have {
-			m.setFlash(lvUnknown, "Check the items first (press c), so it is clear what is missing.")
+			m.setFlash(lvUnknown, "Check the items first (press c).")
 			return nil
 		}
 		// From the cursor on, then from the top.
@@ -400,7 +400,7 @@ func (t *secretsTab) key(m *model, k tea.KeyPressMsg) tea.Cmd {
 		return nil
 	case "e", "enter":
 		if !m.audit.have {
-			m.setFlash(lvUnknown, "Check the items first (press c), so it is clear which fields already have values.")
+			m.setFlash(lvUnknown, "Check the items first (press c).")
 			return nil
 		}
 		if t.cur >= len(rows) {
@@ -409,16 +409,16 @@ func (t *secretsTab) key(m *model, k tea.KeyPressMsg) tea.Cmd {
 		r := rows[t.cur]
 		it := m.items[r.item]
 		if r.stale != "" {
-			m.setFlash(lvUnknown, "The template does not use this field, so there is nothing to enter. Remove it in Proton Pass if nothing else needs it.")
+			m.setFlash(lvUnknown, "The template does not use this field. Remove it in Proton Pass if nothing else needs it.")
 			return nil
 		}
 		if it.State == state.ItemDuplicate {
-			m.setFlash(lvWarn, "Several items share this title. Remove the extra ones in Proton Pass before changing it.")
+			m.setFlash(lvWarn, "Several items share this title. Remove the extras in Proton Pass first.")
 			return nil
 		}
 		if r.field < 0 {
 			if len(it.Fields) != 1 {
-				m.setFlash(lvUnknown, "Move to the field you want to change, then press e.")
+				m.setFlash(lvUnknown, "Select a field, then press e.")
 				return nil
 			}
 			return t.enter(m, t.cur+1)
