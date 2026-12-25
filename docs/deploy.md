@@ -1,19 +1,34 @@
 # Deploying NixOS LXC containers on Proxmox
 
-One command, from any node in the cluster:
+Everything runs from your **dev box** (any Linux machine with Nix and flakes),
+with one guided tool, `nixlxc`:
 
 ```sh
-./scripts/deploy-lxc.sh            # menu: pick from the hosts not yet deployed
-./scripts/deploy-lxc.sh immich     # or name them
+git clone https://github.com/KleinDev0/NixOS.git nixos-configs
+cd nixos-configs
+nix develop          # nixlxc, pass-cli, ssh, git (nothing installed into the system)
+nixlxc               # guided menu
 ```
 
-It lists every host in the repo with its status **across the whole cluster**.
-Hosts that already exist (even if migrated to another node) can't be picked, so
-nothing is deployed twice. For the chosen hosts it checks everything that doesn't
-need a secret (template, NAS mounts), then asks once (hidden) for a Proton Pass
-token and renders all their secrets. Only after that succeeds does it create the
-containers, push the secrets in, and switch each to `nixosConfigurations.<hostname>`.
-A bad token or a wrong reference stops it before anything is created.
+The menu lists what you can do, and every step picks from lists: hosts,
+nodes, secrets and fields are all read from the repo, so you never type a host,
+item or field name. Every action that writes (to Proton Pass or to Proxmox)
+shows what it will do and asks first. The same steps work as commands for
+scripting (`nixlxc help`):
+
+```sh
+nixlxc status                        # every host's container across the cluster
+nixlxc deploy [--node N] [host...]   # no host: choose from a list
+nixlxc secrets audit|fix|update [host|common|all] [service...]
+nixlxc rotate <host>
+nixlxc join [--force] <host>
+nixlxc nas [--check]
+nixlxc setup                         # your local settings
+```
+
+`nixlxc` drives Proxmox over **root SSH** using your normal `ssh` (one shared
+connection per node for speed). **Nothing is installed on Proxmox**: no Nix, no
+pass-cli, no jq.
 
 Secret inventory: [SECRETS.md](../SECRETS.md).
 
@@ -21,48 +36,64 @@ Secret inventory: [SECRETS.md](../SECRETS.md).
 
 ## 1. One-time setup
 
-### Proxmox host requirements
+### Proxmox requirements
 
+- Root SSH from the dev box to one node (your **entry node**). Put your public
+  key in `/root/.ssh/authorized_keys` on it (Proxmox keeps that file
+  cluster-wide). Other nodes are reached **through** the entry node with
+  `ssh -J`, by their cluster node names, so they also need to accept that key
+  (the cluster-wide file covers it) and the entry node must resolve their names.
+- Host keys are checked as usual. The first time, `nixlxc` stops and tells you
+  to run `ssh root@<entry>` (and `ssh -J root@<entry> root@<node>` for the
+  others) once, so you can compare the fingerprint and accept it. It never
+  turns host key checking off.
 - Proxmox VE with `devN` passthrough for containers (`pct create --dev0`). Proxmox
   added this in 8.1, as far as I know. On older versions, add `/dev/net/tun` by hand
   with `lxc.cgroup2.devices.allow` / `lxc.mount.entry`.
-- `/dev/net/tun` exists on the host (Tailscale needs it in every container).
-- `git`, `curl`, `jq` and `nfs-common` installed (`apt install git curl jq nfs-common`).
-- In a cluster: the standard root SSH between nodes (Proxmox sets it up), which the
-  scripts use to reach containers on other nodes.
+- `/dev/net/tun` on every node (Tailscale needs it in every container). The
+  deploy checks it on the target node.
+- For NAS-backed apps: an NFS client on every node (`mount.nfs`). As far as I
+  know Proxmox VE ships `nfs-common` already (unverified); `nixlxc nas` checks
+  and tells you to `apt install nfs-common` if it's missing.
 
-### Install pass-cli on the Proxmox host
+### Your local settings: `nixlxc setup`
 
-From the [installation docs](https://protonpass.github.io/pass-cli/get-started/installation/):
+Things that identify your infrastructure (the entry node, the NAS address) are
+**not in the repo** (it's public). They live in
+`${XDG_CONFIG_HOME:-~/.config}/nixlxc/config` (mode 0600) on the dev box.
+`nixlxc setup` walks you through it, and the first command that needs it runs
+setup for you. The file is `KEY=VALUE`, parsed, never sourced:
 
 ```sh
-curl -fsSL https://proton.me/download/pass-cli/install.sh | bash
-pass-cli --version
+PVE_HOST=<entry node: host name, address or ~/.ssh/config alias>
+NAS_SERVER=<NAS LAN address or local DNS name>     # optional
+NAS_EXPORT_BASE=/mnt/<pool>/data                   # the "data" parent dataset
+NFS_OPTIONS=nfsvers=4,hard,noatime                 # default
 ```
 
-If you'd rather not pipe a script into bash, the same page documents a manual install:
-download the binary listed in `https://proton.me/download/pass-cli/versions.json`,
-check its sha256, then `chmod +x` it and put it in your `PATH`.
+### pass-cli
 
-Don't log in on the Proxmox host. The scripts log in on every run, with a
-session that lives only in `/dev/shm` and is logged out and deleted on exit.
+`nix develop` provides it (`proton-pass-cli` from the same stable nixpkgs).
+Don't log in to it for nixlxc: every run logs in with a token, in a session
+that lives only in a private directory on tmpfs (`$XDG_RUNTIME_DIR` or
+`/dev/shm`), and is logged out and wiped on exit, including Ctrl-C.
 
 ### Create the vault and two access tokens
 
 There are two tokens on purpose. The deploy token can only **read**. Writing
 needs a separate **editor** token that you mint only when you change secrets.
 
-On your **workstation** (not the Proxmox host), log in to pass-cli as yourself:
+Logged in to pass-cli as yourself (in another terminal, `pass-cli login`):
 
 ```sh
 pass-cli vault create --name PassCLI           # or create it in the Proton Pass app
 
-# Read-only, used by deploy-lxc.sh / rotate-secrets.sh on the Proxmox host
+# Read-only, used by deploy / rotate / audit
 pass-cli pat create --name proxmox-deploy --expiration 3m
 pass-cli pat access grant --personal-access-token-name proxmox-deploy \
   --vault-name PassCLI --role viewer
 
-# Read-write, used only by set-secrets.sh. Short-lived; mint it when needed.
+# Read-write, used only to fill in or change secrets. Short-lived; mint it when needed.
 pass-cli pat create --name secrets-editor --expiration 1h
 pass-cli pat access grant --personal-access-token-name secrets-editor \
   --vault-name PassCLI --role editor
@@ -72,55 +103,62 @@ Each token is shown **once**. Store the deploy token in a *different* vault (not
 `PassCLI`), so the token can't read itself. Expiry is mandatory (`1h`…`1y`). Renew
 with `pass-cli pat renew` (the old token stops working at once).
 
-You don't need to remember any of this: every script prints these instructions,
-for the role it needs (viewer or editor), right before it asks for the token.
+You don't need to remember any of this: nixlxc prints these instructions, for
+the role it needs (viewer or editor), right before it asks for the token. The
+token is read at a hidden prompt and handed only to `pass-cli login` through
+that one process's environment: never a command-line argument, a file or a log.
 
-### Fill and check the vault: `set-secrets.sh`
+### Fill and check the vault: Secrets
 
-Rather than creating items by hand, let the script do it. It reads the item and
-field names from `secrets/<host>/*.env.tmpl`, so they always match what the
-deploy reads. **By default it only audits** and changes nothing:
+Choose **Secrets** in the menu (or `nixlxc secrets`). Pick what to look at
+(a host, *common* = shared by every host, or *everything*), then *Check only*
+(viewer token, changes nothing) or *Check and fix* (editor token).
 
-```sh
-./scripts/set-secrets.sh headscale                  # AUDIT: report only (viewer token is enough)
-./scripts/set-secrets.sh --fix headscale            # create missing items, fill missing/empty fields
-./scripts/set-secrets.sh --update music navidrome   # re-enter every field of one item
+It shows every field the templates expect, with its status:
+
 ```
-
-The audit reports, per item:
+    Item (vault/title)           Field                        Status
+    ------------------           -----                        ------
+    PassCLI/headscale-newt       PANGOLIN_ENDPOINT            OK
+                                 NEWT_ID                      OK
+                                 NEWT_SECRET                  missing or empty
+    PassCLI/admin-ssh            ADMIN_SSH_KEY                OK
+```
 
 | Status / finding | Meaning | Repair |
 |---|---|---|
-| `MISSING` | item doesn't exist | `--fix` |
+| `MISSING` | item doesn't exist | *Fill in what's missing* (`secrets fix`) |
 | `DUPLICATE` | several items share the title, so deploys pick one at random | delete the extras in Proton Pass (the IDs are listed) |
-| field missing or empty | checked one field at a time with `pass-cli inject`, exactly like a deploy | `--fix` |
-| stored as `text`, not hidden | right name, but the value is visible in the app | `--update` (Enter keeps the value) |
-| stale fields | fields on the item the template no longer uses | `--update` drops them |
-| placeholder `none` | informational: a value marked as not set yet | set the real value with `--update` |
+| `missing or empty` | checked one field at a time with `pass-cli inject`, exactly like a deploy | *Fill in what's missing* |
+| `placeholder` | informational: a value marked as not set yet (`none`) | *Change chosen fields* |
+| stored as `text`, not hidden | right name, but the value is visible in the app | *Change chosen fields* (`secrets update`); Enter keeps the value |
+| stale fields | fields on the item the template no longer uses | `secrets update` drops them |
 
 The field-type and stale-field checks read `pass-cli item view --output json`.
 The docs don't describe that JSON, so these checks are best-effort, and the audit
-says "not checked" if it can't parse it. Exit status: `0` all OK, `1` issues found.
+says "not checked" if it can't parse it. `nixlxc secrets audit` exits `0` when
+everything is OK, `1` when it found issues.
+
+Then, with the editor token, *Fill in what's missing* asks only for those, and
+*Change chosen fields* lets you pick fields from a list. Before each value it
+shows what the value is and where to get it (from the `# What:` / `# Get it:`
+lines in the template). Values are typed at a hidden prompt, twice; where the
+template allows it (`# gen: base64-32`), `:gen` makes 32 random bytes (base64).
+Enter keeps a field's current value.
 
 How writes work:
 
-- Write modes need the **editor** token. Each value is typed at a hidden prompt,
-  twice. Type `:gen` for 32 random bytes (base64).
-- `--fix` asks only for what's missing or empty and keeps everything else.
-  `--update` asks for every field. Press Enter to keep a field's current value
-  (still re-stored cleanly as hidden).
 - Items are **re-created**: the new item first, then the old one is permanently
   deleted, after you confirm. `pass-cli item update` only takes values as
-  command-line arguments, which `ps` and endpoint monitoring can see. The script
-  never puts a value in a process argument (values go to pass-cli as JSON on stdin).
+  command-line arguments, which `ps` and endpoint monitoring can see. nixlxc never
+  puts a value in a process argument (values go to pass-cli as JSON on stdin).
 - Afterwards every field is read back with `pass-cli inject` and compared.
-- It runs anywhere with pass-cli, `jq` and `/dev/shm` (Linux). No root or Proxmox needed.
 
-Then push changes into running containers with `rotate-secrets.sh <host>`.
+Then push changes into running containers with **Rotate secrets** (`nixlxc rotate <host>`).
 
 ### Build the template and upload it
 
-On a machine with Nix and flakes (e.g. the dev box), from this repo:
+On the dev box, from this repo:
 
 ```sh
 nix build .#lxc-template
@@ -130,28 +168,25 @@ scp result/tarball/*.tar.xz \
 ```
 
 `/var/lib/vz/template/cache/` is the `local` storage's template directory, so the
-scripts' default `TEMPLATE=local:vztmpl/nixos-lxc-template.tar.xz` finds it.
-Rebuild and re-upload it now and then. The template only needs to boot and run
-`nixos-rebuild`, because each container switches to its own config straight away.
+default `TEMPLATE=local:vztmpl/nixos-lxc-template.tar.xz` finds it. Upload it to
+every node you deploy on (local storage is per node; the deploy checks it with
+`pvesm path` on the target node). Rebuild and re-upload it now and then. The
+template only needs to boot and run `nixos-rebuild`, because each container
+switches to its own config straight away.
 
 > Your SSH public key isn't baked into the template (or any host). Every deploy
 > installs it from the Proton Pass item `admin-ssh`.
 
-### Clone the repo on the Proxmox host
-
-```sh
-git clone https://github.com/KleinDev0/NixOS.git /root/nixos-configs
-```
+### Where containers build from
 
 The repo is public, so containers build straight from
-`github:KleinDev0/NixOS/<commit>#<host>`, the exact commit you have checked out.
-That commit must be pushed. The scripts refuse uncommitted changes. If the repo
-ever goes private, the script detects it and instead tars this checkout
-(`git archive HEAD`, no `.git`) into the container and builds from that.
-No GitHub credential ever goes into a container. Note: nightly auto-upgrade
-pulls `site.flakeUrl` from GitHub, so it would stop working on a private repo.
-
-Clone it on any one node. The scripts work cluster-wide from there.
+`github:KleinDev0/NixOS/<commit>#<host>`, the exact commit you have checked out
+on the dev box. That commit must be pushed, and nixlxc refuses uncommitted
+changes. If the repo ever goes private, nixlxc detects it (an anonymous
+`git ls-remote`) and instead streams `git archive HEAD` (tracked files only, no
+`.git`) into the container and builds from that. No GitHub credential ever goes
+into a container. Note: nightly auto-upgrade pulls `site.flakeUrl` from GitHub,
+so it would stop working on a private repo.
 
 ### NAS storage (TrueNAS)
 
@@ -188,7 +223,7 @@ never change.
 **Why Mapall.** NFS checks access by the uid the client sends, and two things
 check the share as root, not as the app:
 
-- `deploy-lxc.sh` and `setup-nas.sh` look for `.nas` as root on the node. TrueNAS
+- `nixlxc deploy` and `nixlxc nas` look for `.nas` as root on the node. TrueNAS
   squashes root to `nobody` by default, which can't look inside a `0700` directory.
 - systemd in the container checks `.nas` before starting the app (Immich's
   `AssertPathExists`). Container root reaches the NAS as uid 100000.
@@ -196,25 +231,23 @@ check the share as root, not as the app:
 Both would fail with owner-only permissions, and Immich would refuse to start.
 Mapall makes every request from the nodes count as the app's uid, so the checks
 and the app all work, and anything written lands owned by the app.
-(Not tested against TrueNAS yet: if `setup-nas.sh --check` reports
-"no .nas marker", check the Mapall settings first.)
+(Not tested against TrueNAS yet: if `nixlxc nas --check` reports
+"NO MARKER", check the Mapall settings first.)
 
-**On Proxmox, once for the whole cluster:**
+**On Proxmox, once for the whole cluster:** set the NAS address with
+`nixlxc setup`, then choose **NAS mounts** in the menu (or run it directly):
 
 ```sh
-cat > /etc/nas.conf <<'EOF'
-NAS_SERVER=<NAS LAN address or local DNS name>
-NAS_EXPORT_BASE=/mnt/<pool>/data
-# NFS_OPTIONS=nfsvers=4,hard,noatime     (default)
-EOF
-./scripts/setup-nas.sh          # installs and mounts on every online node, then reports
-./scripts/setup-nas.sh --check  # report only
+nixlxc nas          # installs and mounts on every online node, then reports
+nixlxc nas --check  # report only
 ```
 
-`/etc/nas.conf` stays on that node and out of the repo. The list of datasets
-comes from the repo (every `/mnt/nas/<app>` in `hosts/*/container.conf`). The
-mounts are systemd units ordered before Proxmox starts guests at boot.
-Re-run the script after adding an app or a node. It's safe to repeat.
+The list of datasets comes from the repo (every `/mnt/nas/<app>` in
+`hosts/*/container.conf`). nixlxc writes one systemd `.mount` unit per dataset
+(`Before=pve-guests.service`, `_netdev`, `WantedBy=remote-fs.target`) to every
+online node over SSH, enables and starts it, and reports per node whether each
+dataset is mounted and has its marker. Offline nodes are listed with a warning.
+Re-run it after adding an app or a node. It's safe to repeat.
 
 Use the NAS's **LAN** address, not MagicDNS. Headscale runs in this cluster, so
 storage over the tailnet would make every NAS mount depend on Headscale (and on
@@ -230,34 +263,44 @@ container's own disk, not the NAS, so restore its database dump inside the conta
 ## 2. Deploying a container
 
 ```sh
-cd /root/nixos-configs && git pull
-./scripts/deploy-lxc.sh
+cd nixos-configs && git pull
+nix develop
+nixlxc            # then: Deploy
 ```
 
 ```
   Deployable hosts (status across the whole cluster):
 
-     -   headscale      deployed: CT 100 on pve2 (running)
-     1)  immich         not deployed
-     2)  music          not deployed
+    -    headscale  deployed: CT 100 on pve2 (running)
+    1)   immich     not deployed
+    2)   music      not deployed
 
-  Deploy which? Numbers (e.g. 1 3), 'a' = all not deployed, Enter = cancel:
+  Deploy which? (numbers like 1 3 or 1-3, a = all, Enter = back, q = quit):
 ```
 
-The script:
+Then it asks which node to create them on (Enter = your entry node).
+`nixlxc deploy immich` deploys on the entry node, `--node <node>` picks another.
+
+nixlxc:
 
 1. lists every host and its status across the cluster (`pvesh /cluster/resources`).
-   Deployed hosts can't be selected. Named hosts that already exist are skipped.
-2. checks the template and that each host's NAS mounts are mounted **with their
-   `.nas` marker** on this node, before asking for anything
-3. asks once for the token, logs in to pass-cli (session in `/dev/shm`) and renders
-   every selected host's `secrets/<host>/*.env.tmpl`, plus the shared
-   `secrets/common/` ones (the admin SSH key). It checks that every reference
-   resolved to a non-empty value, and stops if the admin key didn't render.
-4. per host (headscale first): `pct create` on this node with the next free ID,
+   Deployed hosts can't be selected. Named hosts that already exist are skipped,
+   and two containers with the same name are an error.
+2. decides the build source (see above) and checks, on the target node, the
+   template and that each host's NAS mounts are mounted **with their `.nas`
+   marker**, before asking for anything. Then it shows the plan and asks once.
+3. asks once for the token, logs in to pass-cli and renders every selected
+   host's `secrets/<host>/*.env.tmpl`, plus the shared `secrets/common/` ones
+   (the admin SSH key), from comment-free copies of the templates. It checks
+   that every reference resolved to a non-empty value, and stops if the admin
+   key didn't render. **Nothing has been created yet.**
+4. per host (headscale first): checks again that no container with that name
+   appeared meanwhile, then `pct create` with the next free ID,
    `--ostype unmanaged --unprivileged 1 --features nesting=1`, sized from
    `hosts/<host>/container.conf`; starts it and waits until DNS works inside
-5. pushes each secret to `/var/lib/secrets/<service>.env` (0600, root)
+5. pushes each secret to `/var/lib/secrets/<service>.env` (0600, root). The
+   content goes over SSH **stdin** into a private temp file on the node, then
+   `pct push`, and the temp file is removed whatever happens.
 6. runs `nixos-rebuild switch --flake …#<host>` inside the container
 7. installs the admin SSH key (re-runs the `admin-ssh` unit) and **stops if no key
    was installed**. NixOS's own "nobody can log in" check is off because the key
@@ -266,15 +309,15 @@ The script:
 
 Every host gets at least the shared `admin-ssh` item (your SSH public key), so
 every deploy asks for the token once.
-If the rebuild fails, the container is left running for inspection. The script
+If the rebuild fails, the container is left running for inspection, and nixlxc
 prints the `pct enter` / `pct destroy` commands. A failed tailnet join only warns,
-because the container works without it. Fix it later with `join-tailnet.sh`.
+because the container works without it. Fix it later with **Tailnet join**.
 
 ### Tailnet join
 
 Headscale pre-auth keys are single-use and short-lived, and any stored key would
 have expired by the next deploy. So **no Tailscale key is stored anywhere**: not in
-Proton Pass, not in the repo. At join time the script:
+Proton Pass, not in the repo. At join time nixlxc:
 
 1. mints a key on the `headscale` container, on whichever node it runs:
    `headscale preauthkeys create --tags tag:services --expiration 10m`
@@ -290,15 +333,16 @@ Proton Pass, not in the repo. At join time the script:
    again unless it's removed from Headscale.
 
 If minting isn't possible (no `headscale` container in the cluster, or it's not
-running), the script asks for the Headscale URL. It then prints the exact
+running), nixlxc asks for the Headscale URL. It then prints the exact
 `headscale preauthkeys create …` command to run and asks for the key at a hidden
 prompt. Press Enter at either prompt to skip.
 
-Re-join, or reprovision, at any time:
+Re-join, or reprovision, at any time (menu: **Tailnet join**, which shows each
+container's tailnet state):
 
 ```sh
-./scripts/join-tailnet.sh music            # joins only if not already on the tailnet
-./scripts/join-tailnet.sh --force music    # log out and re-register
+nixlxc join music            # joins only if not already on the tailnet
+nixlxc join --force music    # log out and re-register
 ```
 
 If you add an ACL policy to Headscale later, give `tag:services` an owner in
@@ -345,13 +389,13 @@ It names no domains or people, so it can live in the repo.
 
 ### First rollout order
 
-1. `./scripts/deploy-lxc.sh headscale`. Its own tailnet join may fail, because
+1. `nixlxc deploy headscale`. Its own tailnet join may fail, because
    Headscale isn't reachable through Pangolin yet. That's expected and only warns.
 2. In Pangolin, on the site Newt connected as, add an **HTTP resource** for your
    Headscale domain, targeting `127.0.0.1:8080`, with **SSO / authentication off**
    (Tailscale clients can't do browser SSO). Check that the Headscale URL now answers.
    (This is done in the UI on purpose: declaring it in Nix would put the domain in the repo.)
-3. `./scripts/join-tailnet.sh headscale` (joins Headscale's own Tailscale client).
+3. `nixlxc join headscale` (joins Headscale's own Tailscale client).
 4. Deploy `immich` and `music`. They join automatically with keys minted on `headscale`.
 
 ### Moving a container to another node
@@ -365,14 +409,14 @@ pct migrate <vmid> <target-node> --restart     # or Migrate in the UI
 - **Restart migration, not live:** containers can't be live-migrated, so expect
   a short stop and start. The root disk is copied if it's on local storage.
 - **NAS mounts:** they're marked `shared=1`, which tells Proxmox the path exists
-  on every node, so it allows the migration. `setup-nas.sh` makes that true by
+  on every node, so it allows the migration. `nixlxc nas` makes that true by
   mounting every NAS dataset on every node.
 - **Travels with the container:** the Tailscale identity, `/var/lib/secrets`, the
   MAC address (so a DHCP reservation still matches), and the uid mapping (the same
   on every node). The container stays on the tailnet under the same name.
-- **The scripts follow it:** `deploy-lxc.sh` shows it as deployed on its new node
-  and won't deploy it again, and `rotate-secrets.sh` / `join-tailnet.sh` find it
-  wherever it is. They run commands over the cluster's own root SSH between nodes.
+- **nixlxc follows it:** `status` and `deploy` show it as deployed on its new node
+  and won't deploy it again, and `rotate` / `join` find it wherever it is. They
+  reach other nodes through the entry node (`ssh -J`).
 - **The target node needs:** the same bridge (`vmbr0`, or `BRIDGE` in `container.conf`)
   and `/dev/net/tun`. Both are standard.
 - **HA** (automatic restart on another node after a failure) additionally needs
@@ -380,19 +424,16 @@ pct migrate <vmid> <target-node> --restart     # or Migrate in the UI
 
 ## 3. Rotating a secret
 
-1. Update the value: `./scripts/set-secrets.sh --update <hostname> [service]`
-   (or edit it in the Proton Pass app). Then `./scripts/set-secrets.sh <hostname>` to audit.
-2. On the Proxmox host:
+1. Update the value: **Secrets** > the host > *Check and fix* > *Change chosen
+   fields* (or `nixlxc secrets update <host> [service]`, or edit it in the
+   Proton Pass app). Audit again afterwards.
+2. **Rotate secrets** > the host (or `nixlxc rotate <host>`).
 
-   ```sh
-   ./scripts/rotate-secrets.sh <hostname>
-   ```
-
-This re-renders **all** of that host's templates, pushes them in, and restarts the
-units that read them (systemd only reads an `EnvironmentFile` when a unit starts).
-Service-to-unit mapping is in `units_for_service` in `scripts/lib/common.sh`
-(`<service>` restarts `<service>.service`). Tailscale keys aren't rotated: they're
-minted per join (`join-tailnet.sh`).
+This re-renders **all** of that host's templates, pushes them in, restarts the
+units that read them (systemd only reads an `EnvironmentFile` when a unit starts),
+and checks the admin SSH key is still installed. Service-to-unit mapping is
+`unitsForService` in `cli/ops.go` (`<service>` restarts `<service>.service`).
+Tailscale keys aren't rotated: they're minted per join.
 
 ## 4. Checklists
 
@@ -402,17 +443,19 @@ minted per join (`join-tailnet.sh`).
       with a new `nixpkgs-<name>` input in `flake.nix` and `site.pinnedPkgs` in `modules/base.nix`.
 - [ ] Add `<name> = { };` to `hosts` in `flake.nix`.
 - [ ] Open service ports only on `tailscale0`: `networking.firewall.interfaces.tailscale0.allowedTCPPorts`.
-- [ ] `hosts/<name>/container.conf` with sizing (keys: `scripts/lib/common.sh`).
+- [ ] `hosts/<name>/container.conf` with sizing (keys and defaults: `confDefaults` in `cli/repo.go`).
 - [ ] If it keeps data on the NAS:
   - [ ] `MP0=/mnt/nas/<app>,mp=<path>,shared=1` (add `ro=1` if it only reads)
   - [ ] pin the service's uid/gid in `default.nix` (next free: 2003)
   - [ ] `site.nas.<app> = { path = ...; units = [ ... ]; };` (the marker guard)
   - [ ] on TrueNAS: child dataset under `data`, owner `100000+uid`, NFS share, `touch .nas`
-  - [ ] `./scripts/setup-nas.sh` after pushing (mounts it on every node)
+  - [ ] `nixlxc nas` after pushing (mounts it on every node)
 - [ ] Tailscale needs nothing: the deploy mints a single-use key and joins automatically.
-- [ ] If the service has secrets: `secrets/<name>/<service>.env.tmpl`, then
-      `./scripts/set-secrets.sh --fix <name>` and audit. Update SECRETS.md.
-- [ ] `nix flake check`. Commit and push. Then `deploy-lxc.sh <name>` on the Proxmox host.
+- [ ] If the service has secrets: `secrets/<name>/<service>.env.tmpl` (with
+      `# What:` / `# Get it:` help per value), then **Secrets** > `<name>` to fill
+      and audit. Update SECRETS.md.
+- [ ] `nix flake check` (it also parses every `container.conf` and template).
+      Commit and push. Then **Deploy**.
 
 ### Adding a secret to a service
 
@@ -423,8 +466,14 @@ minted per join (`join-tailnet.sh`).
       in the repo and render it with `envsubst` in `ExecStartPre` into a 0700
       `RuntimeDirectory` (as a script file: systemd expands `$VARS` in `Exec*=` lines).
       If the app reads settings from env vars (Headscale does), the env file alone is enough.
-- [ ] `secrets/<host>/<service>.env.tmpl` line: `VAR={{ pass://PassCLI/<host>-<service>/VAR }}`.
-- [ ] If the unit isn't `<service>.service`, add it to `units_for_service`.
-- [ ] `./scripts/set-secrets.sh <host> <service>`: the audit reports the new field as missing.
-      Then `--fix` to fill it. Add a row to SECRETS.md.
+- [ ] `secrets/<host>/<service>.env.tmpl`, with the help lines the guided prompts show:
+
+      # What: what the value is (no domains or names: the repo is public)
+      # Get it: where to find it, or how to make it
+      # gen: base64-32          (only if 32 random bytes are a valid value)
+      VAR={{ pass://PassCLI/<host>-<service>/VAR }}
+
+- [ ] If the unit isn't `<service>.service`, add it to `unitsForService` in `cli/ops.go`.
+- [ ] **Secrets** > `<host>`: the audit reports the new field as missing.
+      *Fill in what's missing*. Add a row to SECRETS.md.
 - [ ] Never: a value in the repo, a Nix string, `builtins.readFile`, or an option that takes the value itself.

@@ -38,15 +38,14 @@ modules/             baseline every host imports
   firewall.nix       default-deny
   secrets.nix        /var/lib/secrets convention (paths only, never values)
   nas.nix            NAS bind-mount guard (apps refuse to start without the .nas marker)
-  tailscale.nix      Tailscale client + Tailscale SSH (joining is done by the scripts)
+  tailscale.nix      Tailscale client + Tailscale SSH (joining is done by nixlxc)
   auto-upgrade.nix   nightly upgrade (base nixpkgs only)
 hosts/<name>/        one directory per server/service
   default.nix        NixOS config (nixosConfigurations.<name>)
-  container.conf     Proxmox sizing/network for deploy-lxc.sh (non-secret)
+  container.conf     Proxmox sizing/network for nixlxc deploy (non-secret)
 hosts/lxc-template/  base image every container starts from
-secrets/<name>/      <service>.env.tmpl: pass:// references for pass-cli inject
-scripts/             deploy-lxc.sh (menu), set-secrets.sh (audit/fill Proton Pass),
-                     rotate-secrets.sh, join-tailnet.sh, setup-nas.sh (NAS on every node)
+secrets/<name>/      <service>.env.tmpl: pass:// references (+ help) for pass-cli inject
+cli/                 nixlxc: guided deploy CLI (Go), run from the dev box over root SSH
 docs/deploy.md       deployment guide
 SECRETS.md           secret inventory
 ```
@@ -54,14 +53,24 @@ SECRETS.md           secret inventory
 ## Before first deploy
 
 Nothing identifying is in this public repo: your SSH public key, the domains
-(Headscale URL, MagicDNS domain, Pangolin endpoint) and the NAS address live in
-Proton Pass or on the Proxmox node, and are applied at deploy time (see SECRETS.md).
+(Headscale URL, MagicDNS domain, Pangolin endpoint) and your Proxmox/NAS addresses live in
+Proton Pass or in a local settings file on your dev box (`nixlxc setup`), and are
+applied at deploy time (see SECRETS.md).
 The repo builds as-is (`nix flake check`).
 
 ## Deploying
 
-From any Proxmox node: `./scripts/deploy-lxc.sh` shows a menu of hosts not yet deployed
-anywhere in the cluster. Containers can be migrated between nodes with Proxmox's own tools.
+From your dev box (any Linux machine with Nix), nothing installed on Proxmox:
+
+```sh
+git clone https://github.com/KleinDev0/NixOS.git nixos-configs && cd nixos-configs
+nix develop    # nixlxc, pass-cli, ssh, git
+nixlxc         # guided menu: status, deploy, secrets, rotate, tailnet join, NAS mounts
+```
+
+`nixlxc` drives Proxmox over root SSH (one entry node; the others through it).
+Deploy shows the hosts not yet deployed anywhere in the cluster. Containers can be
+migrated between nodes with Proxmox's own tools.
 Full guide, including one-time setup and rotation: **[docs/deploy.md](docs/deploy.md)**.
 
 ```sh
@@ -73,7 +82,7 @@ nix build .#lxc-template   # base template tarball -> result/tarball/*.tar.xz
 No secret values live in this repo, in any form. Services read
 `/var/lib/secrets/<service>.env` at runtime. That file is rendered from Proton Pass
 (`secrets/<host>/<service>.env.tmpl`, `pass://` references only) and pushed in by the
-deploy script. Inventory and rules: **[SECRETS.md](SECRETS.md)**.
+deploy tool. Inventory and rules: **[SECRETS.md](SECRETS.md)**.
 
 ## Day to day
 

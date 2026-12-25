@@ -2,7 +2,7 @@
 #
 # Nothing about the tailnet lives in Nix (no Headscale URL, no key), so no
 # identifying detail reaches this public repo or the Nix store. Joining is done
-# by scripts/deploy-lxc.sh (after the rebuild) and scripts/join-tailnet.sh:
+# by `nixlxc deploy` (after the rebuild) and `nixlxc join`:
 #   1. mint a single-use, short-lived, tagged pre-auth key on the Headscale
 #      container, and read the Headscale URL from that container's runtime config
 #   2. push the key to /var/lib/secrets/tailscale-authkey (root, 0600)

@@ -5,30 +5,34 @@
 - the paths where secrets exist at runtime (`/var/lib/secrets/<service>.env`, root, 0600), and
 - `pass://` references to where each value lives in Proton Pass.
 
-`scripts/deploy-lxc.sh` and `scripts/rotate-secrets.sh` render
-`secrets/<hostname>/<service>.env.tmpl` with `pass-cli inject` and push the result
-into the container. See [docs/deploy.md](docs/deploy.md).
+`nixlxc deploy` and `nixlxc rotate` render `secrets/<hostname>/<service>.env.tmpl`
+(plus the shared `secrets/common/*.env.tmpl`) with `pass-cli inject` and push the
+result into the container. See [docs/deploy.md](docs/deploy.md).
 
 ## Proton Pass items to create
 
-Easiest: `./scripts/set-secrets.sh <hostname>` audits what's in the vault
-against this table (read-only), `--fix` creates whatever is missing by prompting
-for each value (hidden), and `--update` re-enters everything. See
-[docs/deploy.md](docs/deploy.md).
+Easiest: run `nixlxc` and choose **Secrets**. It reads the item and field names
+from the templates, shows every expected field with its status (OK, MISSING,
+missing or empty, placeholder), and with an editor token fills in what's missing
+or the fields you pick, each at a hidden prompt. See [docs/deploy.md](docs/deploy.md).
 
 Vault: **`PassCLI`**. One item per host and service, named `<hostname>-<service>`.
 Each value is a **custom field named exactly like the variable** (same case: the
 pass-cli docs contradict themselves on whether field names are case-sensitive).
 
-| Host | Service | Variable | Reference | What it is | How to get it |
-|---|---|---|---|---|---|
-| *(all hosts)* | admin-ssh | `ADMIN_SSH_KEY` | `pass://PassCLI/admin-ssh/ADMIN_SSH_KEY` | Your SSH **public** key for the `admin` login (one line, `ssh-ed25519 AAAA… comment`). Not secret, but it identifies you, so it's kept out of the repo. Installed by the `admin-ssh` unit. Private keys are refused. | `cat ~/.ssh/id_ed25519.pub` on your workstation. Template: `secrets/common/admin-ssh.env.tmpl`. |
-| headscale | headscale | `HEADSCALE_SERVER_URL` | `pass://PassCLI/headscale-headscale/HEADSCALE_SERVER_URL` | Public Headscale URL (`https://headscale.<your-domain>`). Not secret, but kept out of the public repo. | Your choice. Must match the Pangolin resource. |
-| headscale | headscale | `HEADSCALE_DNS_BASE_DOMAIN` | `pass://PassCLI/headscale-headscale/HEADSCALE_DNS_BASE_DOMAIN` | MagicDNS suffix: hosts resolve as `<host>.<this>`. Not secret, kept out of the repo. | Your choice. It must not contain the Headscale URL's domain, or Headscale refuses to start. |
-| headscale | newt | `PANGOLIN_ENDPOINT` | `pass://PassCLI/headscale-newt/PANGOLIN_ENDPOINT` | Your public Pangolin server (`https://pangolin.<your-domain>`). Not secret, kept out of the repo. | Shown with the ID and secret when you create the Newt site. |
-| headscale | newt | `NEWT_ID` | `pass://PassCLI/headscale-newt/NEWT_ID` | Newt site ID for the Pangolin tunnel | Pangolin dashboard: add a site of type Newt. The ID is shown with the secret. |
-| headscale | newt | `NEWT_SECRET` | `pass://PassCLI/headscale-newt/NEWT_SECRET` | Newt site secret | Same Pangolin screen. It's shown once, so copy it straight into Proton Pass. |
-| music | navidrome | `ND_PASSWORDENCRYPTIONKEY` | `pass://PassCLI/music-navidrome/ND_PASSWORDENCRYPTIONKEY` | Key Navidrome uses to encrypt stored user passwords (it otherwise uses a built-in default key) | Random 32 bytes, base64: `openssl rand -base64 32`. Set it before the first deploy. **Don't rotate it casually**: changing it after users exist may leave their stored passwords unreadable (unverified, check Navidrome's docs first). |
+**What each value is and where to get it** is written above its line in the
+template (`# What:` / `# Get it:`), and nixlxc shows it right before asking for
+the value. `# gen: base64-32` marks values it can generate for you (`:gen`).
+
+| Host | Service | Variable | Reference | Template |
+|---|---|---|---|---|
+| *(all hosts)* | admin-ssh | `ADMIN_SSH_KEY` | `pass://PassCLI/admin-ssh/ADMIN_SSH_KEY` | `secrets/common/admin-ssh.env.tmpl` |
+| headscale | headscale | `HEADSCALE_SERVER_URL` | `pass://PassCLI/headscale-headscale/HEADSCALE_SERVER_URL` | `secrets/headscale/headscale.env.tmpl` |
+| headscale | headscale | `HEADSCALE_DNS_BASE_DOMAIN` | `pass://PassCLI/headscale-headscale/HEADSCALE_DNS_BASE_DOMAIN` | `secrets/headscale/headscale.env.tmpl` |
+| headscale | newt | `PANGOLIN_ENDPOINT` | `pass://PassCLI/headscale-newt/PANGOLIN_ENDPOINT` | `secrets/headscale/newt.env.tmpl` |
+| headscale | newt | `NEWT_ID` | `pass://PassCLI/headscale-newt/NEWT_ID` | `secrets/headscale/newt.env.tmpl` |
+| headscale | newt | `NEWT_SECRET` | `pass://PassCLI/headscale-newt/NEWT_SECRET` | `secrets/headscale/newt.env.tmpl` |
+| music | navidrome | `ND_PASSWORDENCRYPTIONKEY` | `pass://PassCLI/music-navidrome/ND_PASSWORDENCRYPTIONKEY` | `secrets/music/navidrome.env.tmpl` (generate it; **don't rotate it casually**, see the template) |
 
 **Domains live here too, not in the repo.** The repo is public, so the Headscale URL,
 MagicDNS domain and Pangolin endpoint are stored in Proton Pass and applied at
@@ -37,30 +41,46 @@ and Newt reads `PANGOLIN_ENDPOINT`. Nix holds only `.invalid` placeholders, and
 Headscale refuses to start until the real values are present.
 
 **Shared items** (`secrets/common/`) are rendered for every host. Right now that's
-only `admin-ssh`, your SSH public key. Audit or fill it with
-`./scripts/set-secrets.sh common`.
+only `admin-ssh`, your SSH public key. Audit or fill it with **Secrets** > *common*
+(`nixlxc secrets audit common`).
 Headscale and Immich themselves need no secrets: Headscale generates its own keys in
 `/var/lib/headscale`, and Immich talks to its local PostgreSQL over a Unix socket.
 
 ## Tailscale pre-auth keys: deliberately not stored
 
 Headscale pre-auth keys are single-use and short-lived, so a stored key would
-have expired by the next deploy. Instead, `deploy-lxc.sh` (after the rebuild) and
-`join-tailnet.sh` mint one on the `headscale` container at the moment of joining:
+have expired by the next deploy. Instead, `nixlxc deploy` (after the rebuild) and
+`nixlxc join` mint one on the `headscale` container at the moment of joining:
 
 ```sh
 headscale preauthkeys create --tags tag:services --expiration 10m
 ```
 
 The key is pushed to `/var/lib/secrets/tailscale-authkey`, used once, and the file is
-deleted whether or not the join worked. If minting isn't possible, the script prints
+deleted whether or not the join worked. If minting isn't possible, nixlxc prints
 that command and asks for the key at a hidden prompt. A joined node keeps its
 identity in `/var/lib/tailscale`. Re-join or reprovision with
-`./scripts/join-tailnet.sh [--force] <host>`. Details: [docs/deploy.md](docs/deploy.md#tailnet-join).
+`nixlxc join [--force] <host>`. Details: [docs/deploy.md](docs/deploy.md#tailnet-join).
+
+## How secrets travel
+
+- Tokens and values are typed at hidden prompts (twice for values), never echoed.
+- No secret is ever a command-line argument (`ps` and endpoint monitoring see
+  those), a log line or an error message. Values reach pass-cli as JSON on stdin;
+  the pass-cli token reaches only `pass-cli login`, through its environment.
+- Rendered files exist only in a private 0700 directory on tmpfs
+  (`$XDG_RUNTIME_DIR` or `/dev/shm`) on the dev box, removed on every exit
+  including Ctrl-C. They reach the container over SSH **stdin** into a private
+  temp file on the node, then `pct push` (root, 0600), and that temp file is
+  removed whatever happens.
+- pass-cli reads comment-free copies of the templates, so help comments never
+  reach it.
 
 ## Rules
 
-- Never put a value in a `.tmpl` file. A line is always `KEY={{ pass://PassCLI/<item>/<field> }}`.
+- Never put a value in a `.tmpl` file. A value line is always
+  `KEY={{ pass://PassCLI/<item>/<field> }}`, optionally preceded by
+  `# What:`, `# Get it:` and `# gen: base64-32` lines (no domains or names in them).
 - In Nix, refer to secret **paths** only: `EnvironmentFile`, `environmentFile`,
   `passwordFile` and other `*File` options. Never a Nix string, never
   `builtins.readFile`, never an option that takes the value itself.

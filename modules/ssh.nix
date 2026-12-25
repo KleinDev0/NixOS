@@ -5,7 +5,7 @@
 # renders secrets/common/admin-ssh.env.tmpl into /var/lib/secrets/admin-ssh.env,
 # and the admin-ssh unit below installs it as
 # /var/lib/ssh-authorized-keys/<adminUser> (root-owned, 0644: sshd reads it as
-# the user). It persists across rebuilds. rotate-secrets.sh re-runs it.
+# the user). It persists across rebuilds. `nixlxc rotate` re-runs it.
 { config, pkgs, ... }:
 let
   user = config.site.adminUser;

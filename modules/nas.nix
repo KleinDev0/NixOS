@@ -1,5 +1,5 @@
 # NAS mounts: TrueNAS dataset <pool>/data/<app>, mounted on every Proxmox node
-# at /mnt/nas/<app> (scripts/setup-nas.sh) and bind-mounted into the container
+# at /mnt/nas/<app> (`nixlxc nas`) and bind-mounted into the container
 # (MPn= in hosts/<name>/container.conf, with shared=1 so migration works).
 #
 # Guard: if the NAS mount is missing when the container starts, Proxmox binds
