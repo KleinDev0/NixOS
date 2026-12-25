@@ -12,11 +12,6 @@
     # TODO: add your key(s), e.g. "ssh-ed25519 AAAA... you@laptop"
     adminSshKeys = [ ];
 
-    # Headscale control server URL that every Tailscale client logs in to.
-    # This is the public URL that Pangolin serves (through Newt).
-    # TODO: set your real domain.
-    headscaleUrl = "https://headscale.example.com";
-
     # Where hosts fetch this flake from when they auto-upgrade (the default
     # branch of the public GitHub repo). Set to null to turn auto-upgrade off.
     flakeUrl = "github:KleinDev0/NixOS";

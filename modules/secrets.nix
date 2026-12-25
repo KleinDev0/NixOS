@@ -8,7 +8,8 @@
 #   - modules with a *File option (environmentFile, passwordFile, ...): point it there
 #   - config files that must embed a secret: keep a ${VAR} template here and
 #     render it at service start with envsubst into a 0700 RuntimeDirectory
-#     (see modules/tailscale.nix for the pattern)
+#     (the headscale host uses the env-override variant: the app reads
+#     its settings from env vars, see hosts/headscale/default.nix)
 #
 # Never turn a secret into a Nix string, never read one with builtins.readFile,
 # and never pass a secret to an option that takes the value itself.

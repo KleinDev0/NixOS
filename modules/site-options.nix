@@ -15,11 +15,6 @@ in
       description = "Public SSH keys authorised for the admin user.";
     };
 
-    headscaleUrl = mkOption {
-      type = types.str;
-      description = "Public URL of the Headscale control server.";
-    };
-
     flakeUrl = mkOption {
       type = types.nullOr types.str;
       description = "Flake URI that hosts auto-upgrade from (null disables auto-upgrade).";

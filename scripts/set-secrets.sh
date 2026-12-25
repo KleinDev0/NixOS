@@ -315,9 +315,9 @@ main() {
   done
 
   if [[ $MODE == audit ]]; then
-    pass_login "Proton Pass access token (viewer is enough for an audit)"
+    pass_login viewer
   else
-    pass_login "Proton Pass access token (EDITOR role on the vault)"
+    pass_login editor
   fi
 
   echo >&2

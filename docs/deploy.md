@@ -66,6 +66,9 @@ Each token is shown **once**. Store the deploy token in a *different* vault (not
 `PassCLI`), so the token can't read itself. Expiry is mandatory (`1h`…`1y`). Renew
 with `pass-cli pat renew` (the old token stops working at once).
 
+You don't need to remember any of this: every script prints these instructions,
+for the role it needs (viewer or editor), right before it asks for the token.
+
 ### Fill and check the vault: `set-secrets.sh`
 
 Rather than creating items by hand, let the script do it. It reads the item and
@@ -177,13 +180,19 @@ Proton Pass, not in the repo. At join time the script:
    `headscale preauthkeys create --tags tag:services --expiration 10m`
    (single-use, because `--reusable` is never passed). The tag puts every server in
    the `tag:services` group, and a tagged key needs no `--user`.
-2. pushes it to `/var/lib/secrets/tailscale.env` and restarts `tailscaled-autoconnect`
-3. **deletes the key file**, whether or not the join worked. The node identity stays
-   in `/var/lib/tailscale`, so it never needs a key again unless it's removed from Headscale.
+2. reads the Headscale URL from the `headscale` container's runtime config
+   (`/var/lib/secrets/headscale.env`), so the domain is never in the repo
+3. pushes the key to `/var/lib/secrets/tailscale-authkey` and runs
+   `tailscale up --login-server=<url> --auth-key=file:<that file> --ssh` (passing the
+   key as a file path keeps it out of process arguments)
+4. **deletes the key file**, whether or not the join worked. The node keeps its identity
+   and control server in `/var/lib/tailscale`, so it never needs a key or the URL
+   again unless it's removed from Headscale.
 
 If minting isn't possible (no `headscale` container on this host, or it's not
-running), the script prints the exact `headscale preauthkeys create …` command to
-run, then asks for the key at a hidden prompt. Press Enter to skip.
+running), the script asks for the Headscale URL. It then prints the exact
+`headscale preauthkeys create …` command to run and asks for the key at a hidden
+prompt. Press Enter at either prompt to skip.
 
 Re-join, or reprovision, at any time:
 
@@ -209,8 +218,10 @@ read-only when the service only reads (the music library).
 
 1. `./scripts/deploy-lxc.sh headscale`. Its own tailnet join may fail, because
    Headscale isn't reachable through Pangolin yet. That's expected and only warns.
-2. In Pangolin, check the Headscale resource exists and SSO is **off** (Newt's
-   blueprint declares it). Headscale must be reachable at `site.headscaleUrl`.
+2. In Pangolin, on the site Newt connected as, add an **HTTP resource** for your
+   Headscale domain, targeting `127.0.0.1:8080`, with **SSO / authentication off**
+   (Tailscale clients can't do browser SSO). Check that the Headscale URL now answers.
+   (This is done in the UI on purpose: declaring it in Nix would put the domain in the repo.)
 3. `./scripts/join-tailnet.sh headscale` (joins Headscale's own Tailscale client).
 4. Deploy `immich` and `music`. They join automatically with keys minted on `headscale`.
 
@@ -251,7 +262,8 @@ minted per join (`join-tailnet.sh`).
       `systemd.services.<unit>.serviceConfig.EnvironmentFile`.
 - [ ] If the app needs the secret inside a config file: keep a `${VAR}` template
       in the repo and render it with `envsubst` in `ExecStartPre` into a 0700
-      `RuntimeDirectory` (pattern: `modules/tailscale.nix`).
+      `RuntimeDirectory` (as a script file: systemd expands `$VARS` in `Exec*=` lines).
+      If the app reads settings from env vars (Headscale does), the env file alone is enough.
 - [ ] `secrets/<host>/<service>.env.tmpl` line: `VAR={{ pass://PassCLI/<host>-<service>/VAR }}`.
 - [ ] If the unit isn't `<service>.service`, add it to `units_for_service`.
 - [ ] `./scripts/set-secrets.sh <host> <service>`: the audit reports the new field as missing.

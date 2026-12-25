@@ -49,8 +49,9 @@ SECRETS.md           secret inventory
 
 ## Before first deploy
 
-Fill in the `TODO`s in `site.nix` (SSH keys are required: the build fails without them)
-and in `hosts/headscale/default.nix` (domains, Pangolin endpoint).
+Add your SSH public key in `site.nix` (required: the build fails without it).
+Domains (Headscale URL, MagicDNS domain, Pangolin endpoint) are deliberately
+not in this public repo: they live in Proton Pass with the secrets (see SECRETS.md).
 
 ## Deploying
 

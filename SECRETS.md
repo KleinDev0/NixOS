@@ -22,9 +22,18 @@ pass-cli docs contradict themselves on whether field names are case-sensitive).
 
 | Host | Service | Variable | Reference | What it is | How to get it |
 |---|---|---|---|---|---|
+| headscale | headscale | `HEADSCALE_SERVER_URL` | `pass://PassCLI/headscale-headscale/HEADSCALE_SERVER_URL` | Public Headscale URL (`https://headscale.<your-domain>`). Not secret, but kept out of the public repo. | Your choice. Must match the Pangolin resource. |
+| headscale | headscale | `HEADSCALE_DNS_BASE_DOMAIN` | `pass://PassCLI/headscale-headscale/HEADSCALE_DNS_BASE_DOMAIN` | MagicDNS suffix: hosts resolve as `<host>.<this>`. Not secret, kept out of the repo. | Your choice. It must not contain the Headscale URL's domain, or Headscale refuses to start. |
+| headscale | newt | `PANGOLIN_ENDPOINT` | `pass://PassCLI/headscale-newt/PANGOLIN_ENDPOINT` | Your public Pangolin server (`https://pangolin.<your-domain>`). Not secret, kept out of the repo. | Shown with the ID and secret when you create the Newt site. |
 | headscale | newt | `NEWT_ID` | `pass://PassCLI/headscale-newt/NEWT_ID` | Newt site ID for the Pangolin tunnel | Pangolin dashboard: add a site of type Newt. The ID is shown with the secret. |
 | headscale | newt | `NEWT_SECRET` | `pass://PassCLI/headscale-newt/NEWT_SECRET` | Newt site secret | Same Pangolin screen. It's shown once, so copy it straight into Proton Pass. |
 | music | navidrome | `ND_PASSWORDENCRYPTIONKEY` | `pass://PassCLI/music-navidrome/ND_PASSWORDENCRYPTIONKEY` | Key Navidrome uses to encrypt stored user passwords (it otherwise uses a built-in default key) | Random 32 bytes, base64: `openssl rand -base64 32`. Set it before the first deploy. **Don't rotate it casually**: changing it after users exist may leave their stored passwords unreadable (unverified, check Navidrome's docs first). |
+
+**Domains live here too, not in the repo.** The repo is public, so the Headscale URL,
+MagicDNS domain and Pangolin endpoint are stored in Proton Pass and applied at
+runtime: Headscale reads `HEADSCALE_*` environment variables over its config file,
+and Newt reads `PANGOLIN_ENDPOINT`. Nix holds only `.invalid` placeholders, and
+Headscale refuses to start until the real values are present.
 
 `immich` has no stored secrets at all, so its deploy doesn't ask for a token.
 Headscale and Immich themselves need no secrets: Headscale generates its own keys in
@@ -55,4 +64,5 @@ identity in `/var/lib/tailscale`. Re-join or reprovision with
   Anything Nix evaluates ends up world-readable in `/nix/store`.
 - Config files that must embed a secret: keep a `${VAR}` template in the repo and
   render it at service start with `envsubst` into a 0700 `RuntimeDirectory`
-  (pattern: `modules/tailscale.nix`).
+  (or, if the app reads settings from env vars like Headscale does, just use
+  the env file: see `hosts/headscale/default.nix`).
