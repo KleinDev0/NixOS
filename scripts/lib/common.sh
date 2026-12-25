@@ -84,6 +84,7 @@ ct_exec() {
 # ---------------------------------------------------------------------------
 PASS_SESSION_DIR=""
 RENDER_DIR=""
+JOIN_DIR=""
 RENDERED=() # service names rendered into $RENDER_DIR/<service>.env
 
 cleanup() {
@@ -95,6 +96,7 @@ cleanup() {
     rm -rf -- "$PASS_SESSION_DIR"
   fi
   [[ -n $RENDER_DIR ]] && rm -rf -- "$RENDER_DIR"
+  [[ -n $JOIN_DIR ]] && rm -rf -- "$JOIN_DIR"
   unset PROTON_PASS_PERSONAL_ACCESS_TOKEN
   exit "$rc"
 }
@@ -175,7 +177,98 @@ push_secrets() {
 # units_for_service <service>: systemd units that read <service>.env.
 units_for_service() {
   case $1 in
-    tailscale) echo "tailscaled-autoconnect.service" ;;
     *) echo "$1.service" ;;
   esac
+}
+
+# ---------------------------------------------------------------------------
+# Tailnet join with a just-in-time Headscale pre-auth key
+# ---------------------------------------------------------------------------
+# Pre-auth keys are short-lived and single-use, so they are never stored
+# (not in Proton Pass, not in the repo). When a container needs to join, a
+# fresh key is minted on the Headscale container (same Proxmox host), pushed
+# in, used once, and the file is deleted again whether or not the join worked.
+HEADSCALE_CT="headscale"   # hostname of the Headscale container
+TAILNET_TAGS="tag:services" # every server joins with this tag (tagged keys need no --user)
+KEY_TTL="10m"              # pre-auth key lifetime. Single-use (never --reusable).
+MINT_CMD="headscale preauthkeys create --tags $TAILNET_TAGS --expiration $KEY_TTL"
+
+# ts_state <vmid>: print "<BackendState> <DNSName>" for the container's tailscaled.
+ts_state() {
+  ct_exec "$1" "tailscale status --json --peers=false" 2>/dev/null \
+    | jq -r '"\(.BackendState // "Unknown") \(.Self.DNSName // "")"' 2>/dev/null \
+    || echo "Unknown "
+}
+
+# mint_preauth_key: print a fresh single-use, tagged key, minted on the
+# Headscale container. The key only ever travels through stdout into a shell
+# variable, never through process arguments.
+mint_preauth_key() {
+  local hs json
+  hs=$(find_vmid "$HEADSCALE_CT")
+  [[ -n $hs ]] || { log "no '$HEADSCALE_CT' container on this Proxmox host"; return 1; }
+  pct status "$hs" | grep -q 'status: running' || { log "'$HEADSCALE_CT' ($hs) is not running"; return 1; }
+  json=$(ct_exec "$hs" "$MINT_CMD -o json") || { log "headscale preauthkeys create failed on $hs"; return 1; }
+  jq -er '.key // empty' <<<"$json" || { log "no key in headscale's reply"; return 1; }
+}
+
+# prompt_preauth_key: fallback when minting isn't possible. Shows the exact
+# command to run on the Headscale host, then reads the key at a hidden prompt.
+prompt_preauth_key() {
+  local key
+  [[ -t 0 ]] || { log "no terminal to ask for a key"; return 1; }
+  {
+    echo
+    echo "  Create a key on the Headscale host, then paste it below:"
+    echo
+    echo "    sudo $MINT_CMD"
+    echo
+    echo "  (from the Proxmox host: pct exec <headscale-vmid> -- $NIXOS_BIN/bash -lc '$MINT_CMD')"
+    echo "  Single-use and short-lived, so make it right before you paste. Enter skips the join."
+  } >&2
+  read -rsp "  Pre-auth key (hidden): " key; printf '\n' >&2
+  [[ -n $key ]] || { log "no key given, skipping the tailnet join"; return 1; }
+  printf '%s' "$key"
+}
+
+# join_tailnet <vmid> [force]: join the container to the tailnet if it isn't
+# already. Returns non-zero (with a message) if it couldn't. Never fatal on
+# its own: callers decide.
+join_tailnet() {
+  local vmid=$1 force=${2:-} state key rc=0
+  read -r state _ <<<"$(ts_state "$vmid")"
+  if [[ $state == Running && -z $force ]]; then
+    log "already on the tailnet ($(ts_state "$vmid" | cut -d' ' -f2-))"
+    return 0
+  fi
+
+  log "minting a single-use pre-auth key ($TAILNET_TAGS, $KEY_TTL) on '$HEADSCALE_CT'"
+  key=$(mint_preauth_key) || key=$(prompt_preauth_key) || return 1
+  JOIN_DIR=$(mktemp -d /dev/shm/ts-join.XXXXXXXX)
+  printf 'TAILSCALE_AUTH_KEY=%s\n' "$key" >"$JOIN_DIR/tailscale.env"
+  unset key
+
+  ct_exec "$vmid" "install -d -m 0700 -o root -g root $SECRETS_DIR_IN_CT"
+  pct push "$vmid" "$JOIN_DIR/tailscale.env" "$SECRETS_DIR_IN_CT/tailscale.env" \
+    --perms 600 --user 0 --group 0
+  rm -rf -- "$JOIN_DIR"; JOIN_DIR=""
+
+  if [[ -n $force ]]; then
+    log "logging out of the tailnet first (--force)"
+    ct_exec "$vmid" "tailscale logout" >/dev/null 2>&1 || true
+  fi
+  log "joining the tailnet"
+  # tailscaled-autoconnect is Type=notify: the restart returns once the node
+  # is Running, or fails after systemd's start timeout.
+  ct_exec "$vmid" "systemctl restart tailscaled-autoconnect.service" || rc=$?
+
+  # The key is spent (or useless) either way, so don't leave it lying around.
+  ct_exec "$vmid" "rm -f $SECRETS_DIR_IN_CT/tailscale.env" || true
+
+  read -r state _ <<<"$(ts_state "$vmid")"
+  if [[ $rc -ne 0 || $state != Running ]]; then
+    log "tailnet join failed (state: $state). See: pct exec $vmid -- $NIXOS_BIN/journalctl -u tailscaled-autoconnect"
+    return 1
+  fi
+  log "joined the tailnet as $(ts_state "$vmid" | cut -d' ' -f2-)"
 }

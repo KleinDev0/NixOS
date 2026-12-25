@@ -41,7 +41,8 @@ hosts/<name>/        one directory per server/service
   container.conf     Proxmox sizing/network for deploy-lxc.sh (non-secret)
 hosts/lxc-template/  base image every container starts from
 secrets/<name>/      <service>.env.tmpl: pass:// references for pass-cli inject
-scripts/             set-secrets.sh (fill Proton Pass), deploy-lxc.sh, rotate-secrets.sh
+scripts/             set-secrets.sh (audit/fill Proton Pass), deploy-lxc.sh,
+                     rotate-secrets.sh, join-tailnet.sh (mint key + join tailnet)
 docs/deploy.md       deployment guide
 SECRETS.md           secret inventory
 ```

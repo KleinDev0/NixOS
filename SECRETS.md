@@ -24,32 +24,27 @@ pass-cli docs contradict themselves on whether field names are case-sensitive).
 |---|---|---|---|---|---|
 | headscale | newt | `NEWT_ID` | `pass://PassCLI/headscale-newt/NEWT_ID` | Newt site ID for the Pangolin tunnel | Pangolin dashboard: add a site of type Newt. The ID is shown with the secret. |
 | headscale | newt | `NEWT_SECRET` | `pass://PassCLI/headscale-newt/NEWT_SECRET` | Newt site secret | Same Pangolin screen. It's shown once, so copy it straight into Proton Pass. |
-| headscale | tailscale | `TAILSCALE_AUTH_KEY` | `pass://PassCLI/headscale-tailscale/TAILSCALE_AUTH_KEY` | Headscale pre-auth key for this host's own Tailscale client | Set to `none` for the first deploy (Headscale doesn't exist yet). Afterwards, mint one on the headscale host (see below) and run `rotate-secrets.sh headscale`. |
-| immich | tailscale | `TAILSCALE_AUTH_KEY` | `pass://PassCLI/immich-tailscale/TAILSCALE_AUTH_KEY` | Headscale pre-auth key | Mint on the headscale host (see below). |
-| music | tailscale | `TAILSCALE_AUTH_KEY` | `pass://PassCLI/music-tailscale/TAILSCALE_AUTH_KEY` | Headscale pre-auth key | Mint on the headscale host (see below). |
 | music | navidrome | `ND_PASSWORDENCRYPTIONKEY` | `pass://PassCLI/music-navidrome/ND_PASSWORDENCRYPTIONKEY` | Key Navidrome uses to encrypt stored user passwords (it otherwise uses a built-in default key) | Random 32 bytes, base64: `openssl rand -base64 32`. Set it before the first deploy. **Don't rotate it casually**: changing it after users exist may leave their stored passwords unreadable (unverified, check Navidrome's docs first). |
 
-Hosts with no service secrets (`immich`) still have a Tailscale key. Headscale and
-Immich themselves need no secrets: Headscale generates its own keys in
+`immich` has no stored secrets at all, so its deploy doesn't ask for a token.
+Headscale and Immich themselves need no secrets: Headscale generates its own keys in
 `/var/lib/headscale`, and Immich talks to its local PostgreSQL over a Unix socket.
 
-## Minting a Headscale pre-auth key
+## Tailscale pre-auth keys: deliberately not stored
 
-On the headscale host (`ssh admin@headscale` or `pct enter <id>`):
+Headscale pre-auth keys are single-use and short-lived, so a stored key would
+have expired by the next deploy. Instead, `deploy-lxc.sh` (after the rebuild) and
+`join-tailnet.sh` mint one on the `headscale` container at the moment of joining:
 
 ```sh
-sudo headscale users create infra      # once
-sudo headscale users list              # note the user's ID
-sudo headscale preauthkeys create --user <ID> --expiration 1h
+headscale preauthkeys create --tags tag:services --expiration 10m
 ```
 
-Check `headscale preauthkeys create --help` on the host, since flags have changed
-between Headscale releases. Prefer single-use, short-lived keys. A key is only used for the
-first join: once a node is registered it stays registered, so a later expired key
-does no harm. A redeployed (new) container needs a fresh key.
-
-If the key is `none`, or `/var/lib/secrets/tailscale.env` is missing, the
-autoconnect unit is skipped rather than failed.
+The key is pushed to `/var/lib/secrets/tailscale.env`, used once, and the file is
+deleted whether or not the join worked. If minting isn't possible, the script prints
+that command and asks for the key at a hidden prompt. A joined node keeps its
+identity in `/var/lib/tailscale`. Re-join or reprovision with
+`./scripts/join-tailnet.sh [--force] <host>`. Details: [docs/deploy.md](docs/deploy.md#tailnet-join).
 
 ## Rules
 

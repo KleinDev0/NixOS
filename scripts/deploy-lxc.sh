@@ -6,7 +6,9 @@
 # Run as root from a checkout of the repo. See docs/deploy.md.
 #
 # Order matters: secrets are rendered BEFORE anything is created, so a bad
-# token or a wrong reference stops the run with nothing half-made.
+# token or a wrong reference stops the run with nothing half-made. The tailnet
+# join comes last, with a single-use key minted on the spot (see
+# join-tailnet.sh). A failed join only warns, because the container is fine without it.
 
 # shellcheck source=lib/common.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
@@ -109,7 +111,7 @@ main() {
   [[ $# -eq 1 ]] || usage
   local host=$1 vmid
   require_root
-  require_cmds pct pvesh pvesm pass-cli git awk
+  require_cmds pct pvesh pvesm pass-cli git awk jq
   validate_host "$host"
   load_conf "$host"
 
@@ -120,8 +122,13 @@ main() {
   flake_ref_for "$host"
 
   # 1. Secrets first: a bad token or reference fails here with nothing created.
-  pass_login
-  render_secrets "$host"
+  #    (Hosts without secret templates skip Proton Pass entirely.)
+  if compgen -G "$REPO_ROOT/secrets/$host/*.env.tmpl" >/dev/null; then
+    pass_login
+    render_secrets "$host"
+  else
+    log "no secret templates for $host, so no Proton Pass login needed"
+  fi
 
   # 2. Create and start the container.
   vmid=$(pvesh get /cluster/nextid)
@@ -141,6 +148,13 @@ main() {
     die "rebuild failed. Container $vmid is left running so you can inspect it:
     pct enter $vmid      # look around (journalctl -xe)
     pct destroy $vmid --purge   # then re-run this script"
+  fi
+
+  # 5. Join the tailnet with a freshly minted single-use key. This comes after
+  #    the rebuild on purpose: a failed join must never fail the deploy.
+  if ! join_tailnet "$vmid"; then
+    log "WARNING: $host is deployed but NOT on the tailnet yet. When Headscale is reachable, run:"
+    log "    ./scripts/join-tailnet.sh $host"
   fi
 
   log "done: $host is container $vmid"

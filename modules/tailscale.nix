@@ -1,16 +1,20 @@
 # Tailscale on every host, joined to our Headscale tailnet, with Tailscale SSH.
 #
-# Join key: /var/lib/secrets/tailscale.env holds TAILSCALE_AUTH_KEY (a
-# Headscale pre-auth key), pushed by scripts/deploy-lxc.sh. The tailscale
-# module wants a file containing only the key, so the autoconnect unit renders
-# one from a template into a root-only RuntimeDirectory at start. The key
-# never enters the Nix store.
+# Joining: Headscale pre-auth keys are single-use and short-lived, so none
+# are stored anywhere. scripts/deploy-lxc.sh (after the rebuild) and
+# scripts/join-tailnet.sh mint a fresh tagged key on the Headscale container,
+# push it to /var/lib/secrets/tailscale.env as TAILSCALE_AUTH_KEY, restart
+# tailscaled-autoconnect, then delete the file. The node's identity stays in
+# /var/lib/tailscale, so it never needs a key again unless it's removed from
+# Headscale.
 #
-# If the env file is missing, or the key is "none" (used for the Headscale
-# host's first deploy, before Headscale exists), autoconnect is skipped
-# without failing. Join later by rotating the secret
-# (scripts/rotate-secrets.sh), or by hand:
-#   sudo tailscale up --login-server <site.headscaleUrl> --ssh
+# The tailscale module wants a file containing only the key, so the
+# autoconnect unit renders one from a template into a root-only
+# RuntimeDirectory at start. The key never enters the Nix store. With no env
+# file (the normal state after joining), or an empty or "none" key,
+# autoconnect is skipped, not failed, so boots and rebuilds never depend on
+# an expired key. Manual join:
+#   sudo tailscale up --login-server <site.headscaleUrl> --ssh --auth-key <key>
 { config, pkgs, ... }:
 let
   envFile = "${config.site.secretsDir}/tailscale.env";

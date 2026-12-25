@@ -191,7 +191,7 @@ prompt_value() {
     if [[ -z $a && $can_keep == 1 ]]; then
       VALUE=${CURRENT[$field]} VALUE_KIND=kept; return
     elif [[ -z $a ]]; then
-      echo "  empty values are not allowed (use 'none' where SECRETS.md says so)" >&2; continue
+      echo "  empty values are not allowed" >&2; continue
     elif [[ $a == :gen ]]; then
       VALUE=$(head -c 32 /dev/urandom | base64 -w0) VALUE_KIND=generated; return
     fi
@@ -305,7 +305,10 @@ main() {
     shopt -s nullglob
     for tmpl in "$REPO_ROOT/secrets/$host"/*.env.tmpl; do services+=("$(basename "$tmpl" .env.tmpl)"); done
     shopt -u nullglob
-    [[ ${#services[@]} -gt 0 ]] || die "secrets/$host/ has no templates"
+    if [[ ${#services[@]} -eq 0 ]]; then
+      log "$host has no stored secrets (Tailscale keys are minted at join time, see join-tailnet.sh)"
+      exit 0
+    fi
   fi
   for svc in "${services[@]}"; do
     [[ -f "$REPO_ROOT/secrets/$host/$svc.env.tmpl" ]] || die "no template secrets/$host/$svc.env.tmpl"

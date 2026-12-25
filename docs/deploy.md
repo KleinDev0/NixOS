@@ -87,7 +87,7 @@ The audit reports, per item:
 | field missing or empty | checked one field at a time with `pass-cli inject`, exactly like a deploy | `--fix` |
 | stored as `text`, not hidden | right name, but the value is visible in the app | `--update` (Enter keeps the value) |
 | stale fields | fields on the item the template no longer uses | `--update` drops them |
-| placeholder `none` | informational: fine for the Headscale host's first deploy | set the real value later with `--update` |
+| placeholder `none` | informational: a value marked as not set yet | set the real value with `--update` |
 
 The field-type and stale-field checks read `pass-cli item view --output json`.
 The docs don't describe that JSON, so these checks are best-effort, and the audit
@@ -96,7 +96,7 @@ says "not checked" if it can't parse it. Exit status: `0` all OK, `1` issues fou
 How writes work:
 
 - Write modes need the **editor** token. Each value is typed at a hidden prompt,
-  twice. Type `:gen` for 32 random bytes (base64), or `none` where SECRETS.md says so.
+  twice. Type `:gen` for 32 random bytes (base64).
 - `--fix` asks only for what's missing or empty and keeps everything else.
   `--update` asks for every field. Press Enter to keep a field's current value
   (still re-stored cleanly as hidden).
@@ -160,9 +160,41 @@ The script:
 4. starts the container and waits until DNS works inside it
 5. pushes each secret to `/var/lib/secrets/<service>.env` (0600, root)
 6. runs `nixos-rebuild switch --flake …#<host>` inside the container
+7. joins the tailnet with a freshly minted single-use key (see [Tailnet join](#tailnet-join))
 
+Hosts with no secret templates (e.g. `immich`) skip the token prompt entirely.
 If the rebuild fails, the container is left running for inspection. The script
-prints the `pct enter` / `pct destroy` commands.
+prints the `pct enter` / `pct destroy` commands. A failed tailnet join only warns,
+because the container works without it. Fix it later with `join-tailnet.sh`.
+
+### Tailnet join
+
+Headscale pre-auth keys are single-use and short-lived, and any stored key would
+have expired by the next deploy. So **no Tailscale key is stored anywhere**: not in
+Proton Pass, not in the repo. At join time the script:
+
+1. mints a key on the `headscale` container on this Proxmox host:
+   `headscale preauthkeys create --tags tag:services --expiration 10m`
+   (single-use, because `--reusable` is never passed). The tag puts every server in
+   the `tag:services` group, and a tagged key needs no `--user`.
+2. pushes it to `/var/lib/secrets/tailscale.env` and restarts `tailscaled-autoconnect`
+3. **deletes the key file**, whether or not the join worked. The node identity stays
+   in `/var/lib/tailscale`, so it never needs a key again unless it's removed from Headscale.
+
+If minting isn't possible (no `headscale` container on this host, or it's not
+running), the script prints the exact `headscale preauthkeys create …` command to
+run, then asks for the key at a hidden prompt. Press Enter to skip.
+
+Re-join, or reprovision, at any time:
+
+```sh
+./scripts/join-tailnet.sh music            # joins only if not already on the tailnet
+./scripts/join-tailnet.sh --force music    # log out and re-register
+```
+
+If you add an ACL policy to Headscale later, give `tag:services` an owner in
+`tagOwners`, or tagged keys may be refused. With no policy (the current setup)
+they work as-is.
 
 **Networking:** with `--ostype unmanaged`, Proxmox doesn't configure networking
 inside the container, so NixOS runs DHCP on `eth0` (`modules/lxc.nix`). For a
@@ -175,13 +207,12 @@ read-only when the service only reads (the music library).
 
 ### First rollout order
 
-1. `headscale`, with `headscale-tailscale/TAILSCALE_AUTH_KEY` set to `none`.
+1. `./scripts/deploy-lxc.sh headscale`. Its own tailnet join may fail, because
+   Headscale isn't reachable through Pangolin yet. That's expected and only warns.
 2. In Pangolin, check the Headscale resource exists and SSO is **off** (Newt's
    blueprint declares it). Headscale must be reachable at `site.headscaleUrl`.
-3. Mint pre-auth keys on the headscale host ([SECRETS.md](../SECRETS.md)) and
-   store them in `immich-tailscale`, `music-tailscale` and `headscale-tailscale`.
-4. `./scripts/rotate-secrets.sh headscale` (joins headscale's own Tailscale client),
-   then deploy `immich` and `music`.
+3. `./scripts/join-tailnet.sh headscale` (joins Headscale's own Tailscale client).
+4. Deploy `immich` and `music`. They join automatically with keys minted on `headscale`.
 
 ## 3. Rotating a secret
 
@@ -195,8 +226,9 @@ read-only when the service only reads (the music library).
 
 This re-renders **all** of that host's templates, pushes them in, and restarts the
 units that read them (systemd only reads an `EnvironmentFile` when a unit starts).
-Service-to-unit mapping is in `units_for_service` in `scripts/lib/common.sh`:
-`tailscale` restarts `tailscaled-autoconnect.service`, and anything else restarts `<service>.service`.
+Service-to-unit mapping is in `units_for_service` in `scripts/lib/common.sh`
+(`<service>` restarts `<service>.service`). Tailscale keys aren't rotated: they're
+minted per join (`join-tailnet.sh`).
 
 ## 4. Checklists
 
@@ -207,9 +239,9 @@ Service-to-unit mapping is in `units_for_service` in `scripts/lib/common.sh`:
 - [ ] Add `<name> = { };` to `hosts` in `flake.nix`.
 - [ ] Open service ports only on `tailscale0`: `networking.firewall.interfaces.tailscale0.allowedTCPPorts`.
 - [ ] `hosts/<name>/container.conf` with sizing (keys: `scripts/lib/common.sh`).
-- [ ] `secrets/<name>/tailscale.env.tmpl` (every host joins the tailnet).
-- [ ] `./scripts/set-secrets.sh --fix <name>` (fresh pre-auth key), then
-      `./scripts/set-secrets.sh <name>` to audit. Update SECRETS.md.
+- [ ] Tailscale needs nothing: the deploy mints a single-use key and joins automatically.
+- [ ] If the service has secrets: `secrets/<name>/<service>.env.tmpl`, then
+      `./scripts/set-secrets.sh --fix <name>` and audit. Update SECRETS.md.
 - [ ] `nix flake check`. Commit and push. Then `deploy-lxc.sh <name>` on the Proxmox host.
 
 ### Adding a secret to a service
