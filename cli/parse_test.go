@@ -2,6 +2,7 @@ package main
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -331,7 +332,7 @@ func TestParseConfig(t *testing.T) {
 	}
 	// Round trip through render.
 	c2, err := parseConfig(strings.NewReader(string(c.render())))
-	if err != nil || *c2 != *c {
+	if err != nil || !reflect.DeepEqual(c2, c) {
 		t.Errorf("round trip: %+v %v", c2, err)
 	}
 	for name, bad := range map[string]string{
@@ -429,22 +430,6 @@ func TestPassJSONHelpers(t *testing.T) {
 	}
 }
 
-func TestNASPayload(t *testing.T) {
-	cfg := &Config{NASServer: "192.0.2.5", NASExportBase: "/mnt/tank/data", NFSOptions: defaultNFSOptions}
-	p := nasPayload(false, cfg, []string{"immich", "navidrome"})
-	for _, want := range []string{
-		"check=0\n", "what=192.0.2.5:/mnt/tank/data\n", "opts=nfsvers=4,hard,noatime\n", "apps=(immich navidrome)\n",
-		"Before=pve-guests.service", "Options=$opts,_netdev", "WantedBy=remote-fs.target", "systemd-escape -p --suffix=mount",
-	} {
-		if !strings.Contains(p, want) {
-			t.Errorf("payload missing %q", want)
-		}
-	}
-	if !strings.Contains(nasPayload(true, cfg, []string{"immich"}), "check=1\n") {
-		t.Error("check flag")
-	}
-}
-
 func TestTokenHelp(t *testing.T) {
 	v := tokenHelp("viewer")
 	if !strings.Contains(v, "--name proxmox-deploy --expiration 3m") || !strings.Contains(v, "--vault-name PassCLI --role viewer") {
@@ -453,5 +438,129 @@ func TestTokenHelp(t *testing.T) {
 	e := tokenHelp("editor")
 	if !strings.Contains(e, "--name secrets-editor --expiration 1h") || !strings.Contains(e, "--role editor") || !strings.Contains(e, "EDITOR role") {
 		t.Errorf("editor help:\n%s", e)
+	}
+}
+
+func TestNASPayload(t *testing.T) {
+	cfg := &Config{NASServer: "192.0.2.5", NASExportBase: "/mnt/tank/data", NFSOptions: defaultNFSOptions,
+		NASPaths: map[string]string{"NAVIDROME": "/mnt/tank/media/music"}}
+	p := nasPayload(false, cfg, []string{"immich", "navidrome"})
+	for _, want := range []string{
+		"check=0\n", "opts=nfsvers=4,hard,noatime\n", "apps=(immich navidrome)\n",
+		"whats=(192.0.2.5:/mnt/tank/data/immich 192.0.2.5:/mnt/tank/media/music)\n",
+		"What=$what\n", "app=${apps[$i]}", "what=${whats[$i]}",
+		"Before=pve-guests.service", "Options=$opts,_netdev", "WantedBy=remote-fs.target", "systemd-escape -p --suffix=mount",
+		"changed=()", // the remount of changed units stays
+	} {
+		if !strings.Contains(p, want) {
+			t.Errorf("payload missing %q", want)
+		}
+	}
+	if strings.Contains(p, "What=$what/$app") {
+		t.Error("What= still appends /<app> to a single base")
+	}
+	if !strings.Contains(nasPayload(true, cfg, []string{"immich"}), "check=1\n") {
+		t.Error("check flag")
+	}
+
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("no bash")
+	}
+	// The whole payload is valid bash.
+	for _, chk := range []bool{false, true} {
+		c := exec.Command(bash, "-n")
+		c.Stdin = strings.NewReader(nasPayload(chk, cfg, []string{"immich", "navidrome"}))
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Errorf("bash -n: %v\n%s", err, out)
+		}
+	}
+	// The arrays survive bash parsing element for element, even with values
+	// the config validation would never allow (quoting is not the validator's job).
+	odd := &Config{NASServer: "nas", NASExportBase: "/b", NFSOptions: "o",
+		NASPaths: map[string]string{"X": "/a b/$(id)/'q'"}}
+	head, _, _ := strings.Cut(nasPayload(true, odd, []string{"w", "x"}), "units=()")
+	out, err := exec.Command(bash, "-c", head+`printf '[%s|%s]' "${apps[0]}" "${whats[0]}"; printf '[%s|%s]' "${apps[1]}" "${whats[1]}"`).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "[w|nas:/b/w][x|nas:/a b/$(id)/'q']"; string(out) != want {
+		t.Errorf("arrays: got %s, want %s", out, want)
+	}
+}
+
+func TestConfigNASPaths(t *testing.T) {
+	in := "PVE_HOST=pve1\nNAS_SERVER=192.0.2.5\nNAS_EXPORT_BASE=/mnt/tank/data\n" +
+		"NAS_PATH_NAVIDROME=/mnt/tank/media/music\nNAS_PATH_OLD_APP2=/mnt/tank/old\n"
+	c, err := parseConfig(strings.NewReader(in))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p, custom := c.NASExport("navidrome"); p != "/mnt/tank/media/music" || !custom {
+		t.Errorf("navidrome: %s %v", p, custom)
+	}
+	if p, custom := c.NASExport("immich"); p != "/mnt/tank/data/immich" || custom {
+		t.Errorf("immich: %s %v", p, custom)
+	}
+	if p, custom := c.NASExport("old-app2"); p != "/mnt/tank/old" || !custom {
+		t.Errorf("dash/upper mapping: %s %v", p, custom)
+	}
+	if got := c.unusedNASPaths([]string{"immich", "navidrome"}); !reflect.DeepEqual(got, []string{"NAS_PATH_OLD_APP2"}) {
+		t.Errorf("unused: %v", got)
+	}
+	// Round trip through render, and through save/load.
+	c2, err := parseConfig(strings.NewReader(string(c.render())))
+	if err != nil || !reflect.DeepEqual(c2, c) {
+		t.Errorf("render round trip: %+v %v", c2, err)
+	}
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if _, err := saveConfig(c); err != nil {
+		t.Fatal(err)
+	}
+	c3, err := loadConfig()
+	if err != nil || !reflect.DeepEqual(c3, c) {
+		t.Errorf("save/load round trip: %+v %v", c3, err)
+	}
+	// set / reset, and clone doesn't share the map.
+	d := c.clone()
+	d.setNASPath("navidrome", "")
+	d.setNASPath("immich", "/mnt/tank/photos")
+	if _, custom := c.NASExport("navidrome"); !custom {
+		t.Error("clone shares the overrides map")
+	}
+	if p, _ := d.NASExport("navidrome"); p != "/mnt/tank/data/navidrome" {
+		t.Errorf("reset: %s", p)
+	}
+	if p, custom := d.NASExport("immich"); p != "/mnt/tank/photos" || !custom {
+		t.Errorf("set: %s", p)
+	}
+	if d.validate() != nil {
+		t.Error("valid override rejected")
+	}
+
+	for name, bad := range map[string]string{
+		"relative":       "NAS_PATH_X=media/music\n",
+		"dotdot":         "NAS_PATH_X=/mnt/../etc\n",
+		"space":          "NAS_PATH_X=/mnt/a b\n",
+		"shell":          "NAS_PATH_X=/mnt/$(id)\n",
+		"quote":          "NAS_PATH_X='/mnt/a'\n",
+		"trailing junk":  "NAS_PATH_X=/mnt/a;rm\n",
+		"comma":          "NAS_PATH_X=/mnt/a,b\n",
+		"empty":          "NAS_PATH_X=\n",
+		"no app":         "NAS_PATH_=/mnt/a\n",
+		"lowercase key":  "NAS_PATH_x=/mnt/a\n",
+		"leading _":      "NAS_PATH__X=/mnt/a\n",
+		"dup":            "NAS_PATH_X=/mnt/a\nNAS_PATH_X=/mnt/b\n",
+		"colon (server)": "NAS_PATH_X=nas:/mnt/a\n",
+	} {
+		if _, err := parseConfig(strings.NewReader(bad)); err == nil {
+			t.Errorf("%s: accepted %q", name, bad)
+		}
+	}
+	// A bad path set through the guided flow fails at save time too.
+	e := c.clone()
+	e.NASPaths["Y"] = "/a b"
+	if _, err := saveConfig(e); err == nil {
+		t.Error("saveConfig accepted an invalid override")
 	}
 }
