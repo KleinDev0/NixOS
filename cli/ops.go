@@ -135,6 +135,11 @@ func (a *App) cmdStatus(args []string) error {
 		}
 	}
 	fmt.Fprintln(os.Stderr)
+	if cfg, err := a.config(); err == nil && len(cfg.NASPaths) > 0 {
+		if apps, err := a.repo.NASApps(); err == nil {
+			warnUnusedNASPaths(cfg, apps)
+		}
+	}
 	return nil
 }
 
@@ -143,22 +148,29 @@ func (a *App) cmdStatus(args []string) error {
 // nasPayload: the bash script run on each node (port of setup-nas.sh's
 // node_payload). Values are validated by the caller and quoted with shq.
 func nasPayload(check bool, cfg *Config, apps []string) string {
+	// apps and whats are parallel arrays: whats[i] is the NFS source of
+	// apps[i] (its override, or <base>/<app>). Every element is quoted.
 	q := make([]string, len(apps))
+	w := make([]string, len(apps))
 	for i, a := range apps {
 		q[i] = shq(a)
+		p, _ := cfg.NASExport(a)
+		w[i] = shq(cfg.NASServer + ":" + p)
 	}
 	chk := "0"
 	if check {
 		chk = "1"
 	}
-	head := fmt.Sprintf("set -euo pipefail\ncheck=%s\nroot=%s\nmarker=%s\nwhat=%s\nopts=%s\napps=(%s)\n",
-		chk, shq(nasRoot), shq(nasMarker), shq(cfg.NASServer+":"+cfg.NASExportBase), shq(cfg.NFSOptions), strings.Join(q, " "))
+	head := fmt.Sprintf("set -euo pipefail\ncheck=%s\nroot=%s\nmarker=%s\nopts=%s\napps=(%s)\nwhats=(%s)\n",
+		chk, shq(nasRoot), shq(nasMarker), shq(cfg.NFSOptions), strings.Join(q, " "), strings.Join(w, " "))
 	return head + `units=()
 changed=()
 if [[ $check == 0 ]]; then
   command -v mount.nfs >/dev/null || { echo "  mount.nfs missing on $(hostname -s): apt install nfs-common" >&2; exit 1; }
   install -d -m 0755 "$root"
-  for app in "${apps[@]}"; do
+  for i in "${!apps[@]}"; do
+    app=${apps[$i]}
+    what=${whats[$i]}
     where="$root/$app"
     unit=$(systemd-escape -p --suffix=mount "$where")
     install -d -m 0755 "$where"
@@ -173,7 +185,7 @@ After=network-online.target
 Before=pve-guests.service
 
 [Mount]
-What=$what/$app
+What=$what
 Where=$where
 Type=nfs
 Options=$opts,_netdev
@@ -274,8 +286,16 @@ func (a *App) cmdNAS(args []string) error {
 	if check {
 		mode = "  (check only)"
 	}
-	logf("NAS datasets: %s", strings.Join(apps, " "))
-	logf("from: %s:%s/<app>, options %s", cfg.NASServer, cfg.NASExportBase, cfg.NFSOptions)
+	logf("NAS datasets (NFS options %s):", cfg.NFSOptions)
+	for _, app := range apps {
+		p, custom := cfg.NASExport(app)
+		kind := "default"
+		if custom {
+			kind = "custom"
+		}
+		logf("    %-12s %s:%s  (%s)", app, cfg.NASServer, p, kind)
+	}
+	warnUnusedNASPaths(cfg, apps)
 	logf("nodes: %s%s", strings.Join(online, " "), mode)
 	if !check && isTerminal() && len(args) == 0 {
 		fmt.Fprintf(os.Stderr, "\n  This writes one systemd mount unit per dataset to /etc/systemd/system on\n  every online node, then enables and starts it. It's safe to run again.\n\n")
@@ -379,7 +399,7 @@ func (a *App) cmdSetup(args []string) error {
     %s
   and are never part of the repo.
 `, p)
-	c := *cur
+	c := cur.clone()
 	c.PVEHost, err = askValue("Proxmox entry node",
 		"    This is the node nixlxc connects to, as root over SSH. Give its host name\n"+
 			"    or address (a Host alias from ~/.ssh/config works too). The other nodes\n"+
@@ -401,7 +421,8 @@ func (a *App) cmdSetup(args []string) error {
 		c.NASExportBase, err = askValue("NAS export base path",
 			"    This is the NFS path of the parent dataset, which holds one child dataset\n"+
 				"    per app. For example /mnt/<pool>/data, so that an app is mounted from\n"+
-				"    /mnt/<pool>/data/<app>.\n",
+				"    /mnt/<pool>/data/<app>. An app whose data lives elsewhere can get its\n"+
+				"    own path in the next step.\n",
 			cur.NASExportBase, validNASExport, false)
 		if err != nil {
 			return err
@@ -413,6 +434,9 @@ func (a *App) cmdSetup(args []string) error {
 		if err != nil {
 			return err
 		}
+		if err := a.setupNASPaths(c); err != nil {
+			return err
+		}
 	} else {
 		c.NASExportBase = ""
 	}
@@ -421,12 +445,12 @@ func (a *App) cmdSetup(args []string) error {
 		logf("nothing was saved")
 		return nil
 	}
-	path, err := saveConfig(&c)
+	path, err := saveConfig(c)
 	if err != nil {
 		return err
 	}
 	logf("saved %s", path)
-	a.cfg, a.cl = &c, nil
+	a.cfg, a.cl = c, nil
 	if confirm("  Test the SSH connection to the cluster now?") {
 		cl, err := a.cluster()
 		if err != nil {
@@ -460,4 +484,73 @@ func indent(s, pre string) string {
 		lines[i] = pre + l
 	}
 	return strings.Join(lines, "\n")
+}
+
+// warnUnusedNASPaths: overrides for apps no host uses are kept, but said.
+func warnUnusedNASPaths(cfg *Config, apps []string) {
+	for _, k := range cfg.unusedNASPaths(apps) {
+		warnf("%s in your settings is for an app no host uses (NAS apps: %s). It's ignored; remove it in Settings if it's stale", k, strings.Join(apps, " "))
+	}
+}
+
+// setupNASPaths: every NAS app from the repo with its export path; the user
+// picks apps to give a custom path, or to reset to <base>/<app>.
+func (a *App) setupNASPaths(c *Config) error {
+	apps, err := a.repo.NASApps()
+	if err != nil || len(apps) == 0 {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "\n  NAS export paths\n"+
+		"    By default each app's data is the NFS export %s/<app>. If an app's\n"+
+		"    data lives somewhere else on the NAS, give it its own path here.\n", c.NASExportBase)
+	for {
+		items := make([]item, len(apps))
+		for i, app := range apps {
+			p, custom := c.NASExport(app)
+			kind := "default"
+			if custom {
+				kind = "custom"
+			}
+			items[i] = item{label: app, detail: fmt.Sprintf("%s  (%s)", p, kind)}
+		}
+		for _, k := range c.unusedNASPaths(apps) {
+			items = append(items, item{label: k, detail: "not used by any host (ignored)", disabled: true})
+		}
+		i, err := pickOne("Change which app's path?", items, "App (Enter = done)")
+		if err != nil {
+			return err
+		}
+		if i < 0 {
+			return nil
+		}
+		app := apps[i]
+		if _, custom := c.NASExport(app); custom {
+			j, err := pickOne(app+" has a custom path", []item{
+				{label: "Change it", detail: "enter a different export path"},
+				{label: "Reset to default", detail: c.NASExportBase + "/" + app},
+			}, "Choose")
+			if err != nil {
+				return err
+			}
+			if j < 0 {
+				continue
+			}
+			if j == 1 {
+				c.setNASPath(app, "")
+				continue
+			}
+		}
+		cur := c.NASPaths[nasPathKey(app)]
+		p, err := askValue("Export path for "+app,
+			"    The NFS export holding "+app+"'s data, e.g. /mnt/<pool>/media/"+app+".\n"+
+				"    The same share settings apply wherever it lives: Mapall, allowed\n"+
+				"    hosts, and the .nas marker at its root (docs/deploy.md).\n",
+			cur, validNASExport, true)
+		if err != nil {
+			return err
+		}
+		if p != "" {
+			c.setNASPath(app, p)
+		}
+	}
 }

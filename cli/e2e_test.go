@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -265,7 +266,7 @@ func setupEnv(t *testing.T) *env {
 	// Settings file.
 	cfgDir := filepath.Join(work, "config", "nixlxc")
 	os.MkdirAll(cfgDir, 0o700)
-	os.WriteFile(filepath.Join(cfgDir, "config"), []byte("PVE_HOST=pve-entry\nNAS_SERVER=192.0.2.5\nNAS_EXPORT_BASE=/mnt/tank/data\n"), 0o600)
+	os.WriteFile(filepath.Join(cfgDir, "config"), []byte("PVE_HOST=pve-entry\nNAS_SERVER=192.0.2.5\nNAS_EXPORT_BASE=/mnt/tank/data\nNAS_PATH_NAVIDROME=/mnt/tank/media/music\nNAS_PATH_OLDAPP=/mnt/tank/old\n"), 0o600)
 
 	// Cluster: headscale already runs on pve2 and is on the tailnet.
 	os.MkdirAll(e.stub, 0o700)
@@ -397,7 +398,13 @@ func TestE2E(t *testing.T) {
 		}
 		out := s.output()
 		mustContain(t, out, "pve1 (online, entry)", "pve2 (online)", "pve3 (OFFLINE)")
-		mustContain(t, out, "headscale    100        pve2       running", "immich       -          -          not deployed", "music        -          -          not deployed")
+		// Column widths are cosmetic: compare the fields of each row.
+		row := func(h string) string { return strings.Join(strings.Fields(lineWith(out, "    "+h+" ")), " ") }
+		for h, want := range map[string]string{"headscale": "headscale 100 pve2 running", "immich": "immich - - not deployed", "music": "music - - not deployed"} {
+			if got := row(h); got != want {
+				t.Errorf("status row %q, want %q", got, want)
+			}
+		}
 		e.afterRun(s)
 	})
 
@@ -600,7 +607,87 @@ func TestE2E(t *testing.T) {
 		if c := s.wait(); c != 0 {
 			t.Fatalf("exit %d\n%s", c, s.output())
 		}
-		mustContain(t, s.output(), "NAS datasets: immich navidrome", "pve1:", "immich         mounted, marker OK", "pve2:", "NOT MOUNTED", "pve3 is offline")
+		out := s.output()
+		mustContain(t, out, "NAS datasets (NFS options nfsvers=4,hard,noatime):",
+			"immich       192.0.2.5:/mnt/tank/data/immich  (default)",
+			"navidrome    192.0.2.5:/mnt/tank/media/music  (custom)",
+			"NAS_PATH_OLDAPP in your settings is for an app no host uses",
+			"pve1:", "immich         mounted, marker OK", "pve2:", "NOT MOUNTED", "pve3 is offline")
+		if strings.Contains(out, "/<app>") {
+			t.Error("header still shows a single <base>/<app> source")
+		}
+		e.afterRun(s)
+	})
+
+	t.Run("nas install writes per-app What=", func(t *testing.T) {
+		e.t = t
+		s := e.start(nil, "nas")
+		s.expect("Install and mount on pve1, pve2? [y/N]")
+		s.send("y")
+		if c := s.wait(); c != 0 {
+			t.Fatalf("exit %d\n%s", c, s.output())
+		}
+		for _, n := range []string{"pve1", "pve2"} {
+			units, _ := filepath.Glob(filepath.Join(e.stub, "nodes", n, "systemd", "*.mount"))
+			var whats []string
+			for _, u := range units {
+				for _, l := range strings.Split(readFile(t, u), "\n") {
+					if strings.HasPrefix(l, "What=") {
+						whats = append(whats, l)
+					}
+				}
+			}
+			sort.Strings(whats)
+			want := []string{"What=192.0.2.5:/mnt/tank/data/immich", "What=192.0.2.5:/mnt/tank/media/music"}
+			if strings.Join(whats, "\n") != strings.Join(want, "\n") {
+				t.Errorf("%s: units have %v, want %v", n, whats, want)
+			}
+			if left, _ := filepath.Glob(filepath.Join(e.stub, "nodes", n, "systemd", "*.new")); len(left) > 0 {
+				t.Errorf("%s: .new unit files left: %v", n, left)
+			}
+		}
+		e.afterRun(s)
+	})
+
+	t.Run("settings: custom NAS path, then reset", func(t *testing.T) {
+		e.t = t
+		s := e.start(nil, "setup")
+		s.expect("Proxmox entry node")
+		s.send("") // keep
+		s.expect("NAS address")
+		s.send("")
+		s.expect("NAS export base path")
+		s.send("")
+		s.expect("NFS mount options")
+		s.send("")
+		s.expect("/mnt/tank/media/music  (custom)")
+		s.expect("App (Enter = done)")
+		s.send("1") // immich: default -> custom
+		s.expect("Export path for immich")
+		s.send("/mnt/tank/photos")
+		s.expect("/mnt/tank/photos  (custom)")
+		s.expect("App (Enter = done)")
+		s.send("2") // navidrome: custom -> reset
+		s.expect("Reset to default")
+		s.send("2")
+		s.expect("/mnt/tank/data/navidrome  (default)")
+		s.expect("App (Enter = done)")
+		s.send("")
+		s.expect("Save these settings? [y/N]")
+		s.send("y")
+		s.expect("Test the SSH connection")
+		s.send("n")
+		if c := s.wait(); c != 0 {
+			t.Fatalf("exit %d\n%s", c, s.output())
+		}
+		cfg := readFile(t, filepath.Join(filepath.Dir(e.repo), "config", "nixlxc", "config"))
+		mustContain(t, cfg, "NAS_PATH_IMMICH=/mnt/tank/photos\n", "NAS_PATH_OLDAPP=/mnt/tank/old\n")
+		if strings.Contains(cfg, "NAS_PATH_NAVIDROME") {
+			t.Error("navidrome override not reset")
+		}
+		if p := os.Getenv("NIXLXC_E2E_SETTINGS_TRANSCRIPT"); p != "" {
+			os.WriteFile(p, []byte(s.output()), 0o600)
+		}
 		e.afterRun(s)
 	})
 

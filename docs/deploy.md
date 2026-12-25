@@ -77,6 +77,7 @@ PVE_HOST=<entry node: host name, address or ~/.ssh/config alias>
 NAS_SERVER=<NAS LAN address or local DNS name>     # optional; a bare host, no https://
 NAS_EXPORT_BASE=/mnt/<pool>/data                   # the "data" parent dataset
 NFS_OPTIONS=nfsvers=4,hard,noatime                 # default
+NAS_PATH_NAVIDROME=/mnt/<pool>/media/music         # optional, per app (see NAS storage)
 ```
 
 ### pass-cli
@@ -198,8 +199,11 @@ so it would stop working on a private repo.
 
 ### NAS storage (TrueNAS)
 
-App data lives on the NAS, one dataset per app under a parent dataset called
-`data`. Each dataset is mounted on **every** Proxmox node at `/mnt/nas/<app>`
+App data lives on the NAS. By default it is one dataset per app under a parent
+dataset called `data`, exported as `NAS_EXPORT_BASE/<app>` (for example
+`/mnt/<pool>/data/immich`). An app whose data already lives somewhere else on
+the NAS can keep it there: give it its own export path (see *Per-app export
+paths* below). Either way, each dataset is mounted on **every** Proxmox node at `/mnt/nas/<app>`
 and bind-mounted into its container. Nothing appears in the Proxmox storage menu.
 
 | App | NAS dataset | Node mount | In the container | NFS share: Mapall User / Group |
@@ -213,7 +217,8 @@ never change.
 
 **On TrueNAS, once per app:**
 
-1. Create the child dataset under `data` with the **Generic** preset (not SMB:
+1. Create the child dataset under `data` (or wherever you keep it, see
+   *Per-app export paths*) with the **Generic** preset (not SMB:
    that makes names case-insensitive and uses Windows-style permissions).
 2. Set the dataset's owner to the same numeric IDs as in the table, mode `0700`
    for Immich. TrueNAS doesn't need users with those names. The Navidrome library
@@ -256,6 +261,22 @@ The list of datasets comes from the repo (every `/mnt/nas/<app>` in
 online node over SSH, enables and starts it, and reports per node whether each
 dataset is mounted and has its marker. Offline nodes are listed with a warning.
 Re-run it after adding an app or a node. It's safe to repeat.
+
+**Per-app export paths.** In **Settings** (`nixlxc setup`), after the NAS
+address and base path, nixlxc lists every NAS app from the repo with the export
+it will mount, marked *default* (`<base>/<app>`) or *custom*. Pick an app to
+give it its own path (for example a music library at `/mnt/<pool>/media/music`),
+or to reset it to the default. It is saved in your local settings only, as
+`NAS_PATH_<APP>=<path>` (the app name in capitals, e.g. `NAS_PATH_NAVIDROME`),
+never in the repo. `nixlxc nas` prints each app's source before it does
+anything, writes each unit's `What=` from it, and warns about a `NAS_PATH_`
+setting for an app no host uses (it is kept and ignored).
+
+Wherever an app's data lives, its share needs the same setup as above: an
+NFS share with that app's **Mapall** User/Group, **Hosts / Networks** limited to
+your Proxmox nodes, **Read Only** where the app only reads, and the `.nas`
+marker at the root of the exported path. The mount point on the nodes (and in
+the container) doesn't change: it is always `/mnt/nas/<app>`.
 
 Use the NAS's **LAN** address, not MagicDNS. Headscale runs in this cluster, so
 storage over the tailnet would make every NAS mount depend on Headscale (and on
