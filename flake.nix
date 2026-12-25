@@ -21,6 +21,42 @@
   outputs =
     { self, nixpkgs, ... }@inputs:
     let
+      # The dev box tooling (nixlxc and what it runs) comes from the same
+      # stable nixpkgs as the hosts.
+      pkgs = nixpkgs.legacyPackages.x86_64-linux;
+      inherit (nixpkgs) lib;
+
+      # nixlxc: the guided deploy CLI (cli/). Its tests also parse every
+      # hosts/*/container.conf and secrets/**/*.env.tmpl, so `nix flake check`
+      # catches a broken one.
+      nixlxc = pkgs.buildGoModule {
+        pname = "nixlxc";
+        version = "0.1.0";
+        src = lib.fileset.toSource {
+          root = ./.;
+          fileset = lib.fileset.unions [
+            ./cli
+            ./secrets
+            (lib.fileset.fileFilter (f: f.name == "container.conf") ./hosts)
+          ];
+        };
+        modRoot = "cli";
+        subPackages = [ "." ];
+        vendorHash = "sha256-xnRByzFgqxK0E1wbX5pcNlTSfCf2sjD2mPOaWjsXY5A=";
+        env.CGO_ENABLED = 0;
+        ldflags = [
+          "-s"
+          "-w"
+        ];
+        postInstall = ''
+          mv $out/bin/cli $out/bin/nixlxc
+        '';
+        meta = {
+          description = "Guided deploys of this repo's NixOS LXC containers to Proxmox";
+          mainProgram = "nixlxc";
+        };
+      };
+
       # Every host is an x86_64 Proxmox LXC for now.
       mkHost =
         name:
@@ -39,7 +75,7 @@
         };
 
       # One entry per container. The attribute name is the hostname passed to
-      # scripts/deploy-lxc.sh and must match hosts/<name>/ and secrets/<name>/.
+      # `nixlxc deploy` and must match hosts/<name>/ and secrets/<name>/.
       hosts = {
         headscale = { };
         immich = { };
@@ -56,13 +92,46 @@
       # import it a second time and warn). Same derivation either way.
       #   nix build .#lxc-template
       #   -> result/tarball/nixos-image-lxc-proxmox-*.tar.xz
-      packages.x86_64-linux.lxc-template =
-        self.nixosConfigurations.lxc-template.config.system.build.image;
+      packages.x86_64-linux = {
+        lxc-template = self.nixosConfigurations.lxc-template.config.system.build.image;
+        inherit nixlxc;
+      };
 
-      # `nix flake check` builds every host's system closure (eval + build).
-      checks.x86_64-linux = builtins.mapAttrs (
-        _: cfg: cfg.config.system.build.toplevel
-      ) self.nixosConfigurations;
+      #   nix run .#nixlxc -- status
+      apps.x86_64-linux = rec {
+        nixlxc = {
+          type = "app";
+          program = lib.getExe self.packages.x86_64-linux.nixlxc;
+          meta.description = "Guided deploys of this repo's NixOS LXC containers to Proxmox";
+        };
+        default = nixlxc;
+      };
+
+      # `nix develop` at the repo root: everything nixlxc needs, on the dev box
+      # only (nothing is installed into the system, nothing on Proxmox).
+      devShells.x86_64-linux.default = pkgs.mkShell {
+        packages = [
+          self.packages.x86_64-linux.nixlxc
+          pkgs.proton-pass-cli # pass-cli
+          pkgs.openssh
+          pkgs.git
+          # for working on cli/
+          pkgs.go
+          pkgs.gopls
+          pkgs.gotools
+        ];
+        shellHook = ''
+          echo "nixlxc is ready: run 'nixlxc' for the guided menu, 'nixlxc help' for commands."
+        '';
+      };
+
+      # `nix flake check` builds every host's system closure (eval + build)
+      # and nixlxc (which runs its go tests).
+      checks.x86_64-linux =
+        builtins.mapAttrs (_: cfg: cfg.config.system.build.toplevel) self.nixosConfigurations
+        // {
+          inherit nixlxc;
+        };
 
       formatter.x86_64-linux = nixpkgs.legacyPackages.x86_64-linux.nixfmt;
     };

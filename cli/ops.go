@@ -1,0 +1,413 @@
+package main
+
+// rotate, status, nas and setup.
+
+import (
+	"fmt"
+	"os"
+	"strings"
+)
+
+// unitsForService: systemd units that read <service>.env.
+func unitsForService(svc string) []string {
+	return []string{svc + ".service"}
+}
+
+// cmdRotate: re-render a host's secrets, push them, restart the services
+// that read them (systemd only reads an EnvironmentFile at unit start), and
+// verify the admin key.
+func (a *App) cmdRotate(args []string) error {
+	if len(args) > 1 || (len(args) == 1 && strings.HasPrefix(args[0], "-")) {
+		return usageErr("rotate <host>")
+	}
+	cl, err := a.cluster()
+	if err != nil {
+		return err
+	}
+	host := ""
+	if len(args) == 1 {
+		host = args[0]
+	} else {
+		if !isTerminal() {
+			return usageErr("rotate <host>")
+		}
+		if host, err = a.chooseDeployed(cl, "Push secrets again to which container?", nil); err != nil || host == "" {
+			return err
+		}
+	}
+	if err := a.repo.ValidateHost(host); err != nil {
+		return err
+	}
+	ts, err := a.repo.HostTemplates(host)
+	if err != nil {
+		return err
+	}
+	if len(ts) == 0 {
+		return fmt.Errorf("nothing to rotate: %s has no secret templates", host)
+	}
+	ct, err := cl.findRunning(host)
+	if err != nil {
+		return fmt.Errorf("%v (pct push needs it running)", err)
+	}
+	logf("%s is container %s on %s", host, ct.VMID, ct.Node)
+	var svcs []string
+	for _, t := range ts {
+		svcs = append(svcs, t.Service)
+	}
+	if isTerminal() && len(args) == 0 {
+		if !confirm(fmt.Sprintf("  Render %s from Proton Pass, push into %s and restart those services?", strings.Join(svcs, ", "), host)) {
+			logf("cancelled")
+			return nil
+		}
+	}
+
+	p, err := passLogin("viewer")
+	if err != nil {
+		return err
+	}
+	defer p.Close()
+	if err := p.renderHost(a.repo, host); err != nil {
+		return err
+	}
+	if err := requireAdminRendered(p, host); err != nil {
+		return err
+	}
+	if err := a.pushSecrets(cl, p, host, ct.VMID); err != nil {
+		return err
+	}
+	for _, svc := range p.rendered[host] {
+		for _, unit := range unitsForService(svc) {
+			logf("restarting %s", unit)
+			if err := cl.ctExec(ct.VMID, shjoin("systemctl", "restart", unit), cmdOpts{}); err != nil {
+				return fmt.Errorf("restart of %s failed (journalctl -u %s in the container)", unit, unit)
+			}
+		}
+	}
+	if err := installAdminSSH(cl, ct.VMID); err != nil {
+		return fmt.Errorf("the admin SSH key is not installed on %s (journalctl -u %s in the container). SSH logins will be refused until it is", host, adminSSHSvc)
+	}
+	logf("done: rotated %s on %s (container %s)", strings.Join(p.rendered[host], " "), host, ct.VMID)
+	return nil
+}
+
+// cmdStatus: every deployable host's container across the cluster.
+func (a *App) cmdStatus(args []string) error {
+	if len(args) > 0 {
+		return usageErr("status")
+	}
+	cl, err := a.cluster()
+	if err != nil {
+		return err
+	}
+	if err := cl.refresh(); err != nil {
+		return err
+	}
+	nodes, err := cl.nodes()
+	if err != nil {
+		return err
+	}
+	hosts, err := a.repo.Hosts()
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "\n  Nodes:")
+	for _, n := range nodes {
+		s := "online"
+		if !n.Online {
+			s = "OFFLINE"
+		}
+		e := ""
+		if n.Name == cl.entryNode {
+			e = ", entry"
+		}
+		fmt.Fprintf(os.Stderr, "  %s (%s%s)", n.Name, s, e)
+	}
+	fmt.Fprintf(os.Stderr, "\n\n    %-12s %-6s %-10s %s\n", "Host", "CT", "Node", "State")
+	for _, h := range hosts {
+		ct, ok, err := cl.find(h)
+		switch {
+		case err != nil:
+			fmt.Fprintf(os.Stderr, "    %-12s %s\n", h, err)
+		case !ok:
+			fmt.Fprintf(os.Stderr, "    %-12s %-6s %-10s %s\n", h, "-", "-", "not deployed")
+		default:
+			fmt.Fprintf(os.Stderr, "    %-12s %-6s %-10s %s\n", h, ct.VMID, ct.Node, ct.Status)
+		}
+	}
+	fmt.Fprintln(os.Stderr)
+	return nil
+}
+
+// --- NAS ----------------------------------------------------------------------
+
+// nasPayload: the bash script run on each node (port of setup-nas.sh's
+// node_payload). Values are validated by the caller and quoted with shq.
+func nasPayload(check bool, cfg *Config, apps []string) string {
+	q := make([]string, len(apps))
+	for i, a := range apps {
+		q[i] = shq(a)
+	}
+	chk := "0"
+	if check {
+		chk = "1"
+	}
+	head := fmt.Sprintf("set -euo pipefail\ncheck=%s\nroot=%s\nmarker=%s\nwhat=%s\nopts=%s\napps=(%s)\n",
+		chk, shq(nasRoot), shq(nasMarker), shq(cfg.NASServer+":"+cfg.NASExportBase), shq(cfg.NFSOptions), strings.Join(q, " "))
+	return head + `units=()
+if [[ $check == 0 ]]; then
+  command -v mount.nfs >/dev/null || { echo "  mount.nfs missing on $(hostname -s): apt install nfs-common" >&2; exit 1; }
+  install -d -m 0755 "$root"
+  for app in "${apps[@]}"; do
+    where="$root/$app"
+    unit=$(systemd-escape -p --suffix=mount "$where")
+    install -d -m 0755 "$where"
+    cat >"/etc/systemd/system/$unit" <<UNIT
+# Managed by nixos-configs (nixlxc nas). Re-run it instead of editing.
+[Unit]
+Description=NAS dataset $app
+Wants=network-online.target
+After=network-online.target
+# Mount before Proxmox starts guests at boot. Ordering only: if the NAS is
+# down, guests still start and the app refuses to run (marker missing).
+Before=pve-guests.service
+
+[Mount]
+What=$what/$app
+Where=$where
+Type=nfs
+Options=$opts,_netdev
+TimeoutSec=30
+
+[Install]
+WantedBy=remote-fs.target
+UNIT
+    units+=("$unit")
+  done
+  systemctl daemon-reload
+  for unit in "${units[@]}"; do
+    systemctl enable "$unit" >/dev/null 2>&1 || true
+    systemctl start "$unit" 2>/dev/null || true
+  done
+fi
+for app in "${apps[@]}"; do
+  where="$root/$app"
+  if mountpoint -q "$where"; then
+    if [[ -e "$where/$marker" ]]; then s="mounted, marker OK"
+    else s="mounted, NO MARKER (touch $where/$marker on the NAS)"; fi
+  else
+    s="NOT MOUNTED (journalctl -u $(systemd-escape -p --suffix=mount "$where"))"
+  fi
+  printf '    %-14s %s\n' "$app" "$s"
+done
+`
+}
+
+// cmdNAS: nixlxc nas [--check]: mount every NAS dataset on every online node.
+func (a *App) cmdNAS(args []string) error {
+	check := false
+	switch {
+	case len(args) == 0:
+	case len(args) == 1 && args[0] == "--check":
+		check = true
+	default:
+		return usageErr("nas [--check]")
+	}
+	apps, err := a.repo.NASApps()
+	if err != nil {
+		return err
+	}
+	if len(apps) == 0 {
+		return fmt.Errorf("no host uses a %s/<app> mount (MPn= in hosts/*/container.conf)", nasRoot)
+	}
+	cfg, err := a.config()
+	if err != nil {
+		return err
+	}
+	if !cfg.hasNAS() {
+		if !isTerminal() {
+			return fmt.Errorf("NAS_SERVER / NAS_EXPORT_BASE are not set (run nixlxc setup)")
+		}
+		logf("the NAS address isn't set yet")
+		if err := a.cmdSetup(nil); err != nil {
+			return err
+		}
+		if cfg, err = a.config(); err != nil || !cfg.hasNAS() {
+			return fmt.Errorf("NAS_SERVER / NAS_EXPORT_BASE are not set (run nixlxc setup)")
+		}
+	}
+	cl, err := a.cluster()
+	if err != nil {
+		return err
+	}
+	nodes, err := cl.nodes()
+	if err != nil {
+		return err
+	}
+	var online, offline []string
+	for _, n := range nodes {
+		if n.Online {
+			online = append(online, n.Name)
+		} else {
+			offline = append(offline, n.Name)
+		}
+	}
+	if len(online) == 0 {
+		return fmt.Errorf("no online nodes found")
+	}
+	mode := ""
+	if check {
+		mode = "  (check only)"
+	}
+	logf("NAS datasets: %s", strings.Join(apps, " "))
+	logf("from: %s:%s/<app>, options %s", cfg.NASServer, cfg.NASExportBase, cfg.NFSOptions)
+	logf("nodes: %s%s", strings.Join(online, " "), mode)
+	if !check && isTerminal() && len(args) == 0 {
+		fmt.Fprintf(os.Stderr, "\n  This writes a systemd .mount unit per dataset to /etc/systemd/system on\n  every online node, enables and starts it. Safe to repeat.\n\n")
+		if !confirm("  Install and mount on " + strings.Join(online, ", ") + "?") {
+			logf("cancelled")
+			return nil
+		}
+	}
+	payload := nasPayload(check, cfg, apps)
+	for _, n := range online {
+		fmt.Fprintf(os.Stderr, "  %s:\n", n)
+		if err := cl.run(n, "bash -s", cmdOpts{stdin: strings.NewReader(payload), stdout: os.Stderr}); err != nil {
+			warnf("%s failed (see above): %v", n, err)
+		}
+	}
+	for _, n := range offline {
+		warnf("%s is offline. Re-run this when it's back", n)
+	}
+	return nil
+}
+
+// --- setup ----------------------------------------------------------------------
+
+func askValue(label, help, current string, valid func(string) bool, optional bool) (string, error) {
+	fmt.Fprintf(os.Stderr, "\n  %s\n%s", label, help)
+	for {
+		def := ""
+		if current != "" {
+			def = " [" + current + "]"
+		} else if optional {
+			def = " [Enter = skip]"
+		}
+		v, err := readLine("  > " + def + " ")
+		if err != nil {
+			return "", err
+		}
+		if v == "" {
+			v = current
+		}
+		if v == "" && optional {
+			return "", nil
+		}
+		if v != "" && valid(v) {
+			return v, nil
+		}
+		fmt.Fprintln(os.Stderr, "  That doesn't look right, try again.")
+	}
+}
+
+// cmdSetup walks through the local settings file.
+func (a *App) cmdSetup(args []string) error {
+	if len(args) > 0 {
+		return usageErr("setup")
+	}
+	if !isTerminal() {
+		return fmt.Errorf("setup needs an interactive terminal")
+	}
+	p, err := configPath()
+	if err != nil {
+		return err
+	}
+	cur, err := loadConfig()
+	if err != nil {
+		return err
+	}
+	if cur == nil {
+		cur = &Config{NFSOptions: defaultNFSOptions}
+	}
+	fmt.Fprintf(os.Stderr, `
+  Your settings, stored only on this machine in
+    %s  (mode 0600, not part of the repo)
+  Enter keeps the value in [brackets].
+`, p)
+	c := *cur
+	c.PVEHost, err = askValue("Proxmox entry node",
+		"    The node nixlxc connects to as root over SSH (a host name, address, or a\n"+
+			"    Host alias from ~/.ssh/config). Other nodes are reached through it\n"+
+			"    (ssh -J), using the cluster's own node names.\n",
+		cur.PVEHost, validSSHTarget, false)
+	if err != nil {
+		return err
+	}
+	c.NASServer, err = askValue("NAS address (optional, for NAS-backed apps)",
+		"    The NAS's LAN address or local DNS name, not MagicDNS: Headscale runs in\n"+
+			"    this cluster, so storage over the tailnet would depend on it.\n",
+		cur.NASServer, validNASServer, true)
+	if err != nil {
+		return err
+	}
+	if c.NASServer != "" {
+		c.NASExportBase, err = askValue("NAS export base path",
+			"    The NFS path of the parent dataset holding one child dataset per app,\n"+
+				"    e.g. /mnt/<pool>/data (apps are mounted from <this>/<app>).\n",
+			cur.NASExportBase, validNASExport, false)
+		if err != nil {
+			return err
+		}
+		c.NFSOptions, err = askValue("NFS mount options",
+			"    Used for every NAS mount unit.\n",
+			cur.NFSOptions, validNFSOptions, false)
+		if err != nil {
+			return err
+		}
+	} else {
+		c.NASExportBase = ""
+	}
+	fmt.Fprintf(os.Stderr, "\n%s\n", indent(string(c.render()), "    "))
+	if !confirm("  Save these settings?") {
+		logf("not saved")
+		return nil
+	}
+	path, err := saveConfig(&c)
+	if err != nil {
+		return err
+	}
+	logf("saved %s", path)
+	a.cfg, a.cl = &c, nil
+	if confirm("  Test the SSH connection to the entry node now?") {
+		cl, err := a.cluster()
+		if err != nil {
+			return err
+		}
+		nodes, err := cl.nodes()
+		if err != nil {
+			return err
+		}
+		var names []string
+		for _, n := range nodes {
+			names = append(names, n.Name)
+		}
+		logf("connected to %s; cluster nodes: %s", cl.entryNode, strings.Join(names, " "))
+		for _, n := range nodes {
+			if n.Online && n.Name != cl.entryNode {
+				if err := cl.ensureMaster(n.Name); err != nil {
+					warnf("%v", err)
+				} else {
+					logf("%s reachable through %s", n.Name, cl.entryNode)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func indent(s, pre string) string {
+	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
+	for i, l := range lines {
+		lines[i] = pre + l
+	}
+	return strings.Join(lines, "\n")
+}
