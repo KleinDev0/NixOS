@@ -733,6 +733,7 @@ pre-auth keys. Your domains go into the dashboards and Proton Pass, never into t
    - Make a group named exactly `tailnet` and add your user. Only its members may join.
    - *Applications > Create with provider*: OAuth2, slug `headscale`, confidential, redirect URI
      (strict) `https://<headscale's domain>/oidc/callback`, a signing key, **no** encryption key.
+     Under grant types, keep only *Authorization Code*: Headscale needs no other.
 6. **In Pangolin**: publish Authentik's domain as an HTTP resource on the new site, targeting
    `127.0.0.1:9000`, with **SSO / authentication off**.
    Then log in there and add a passkey and a second way in to your user and to `akadmin`. Not
