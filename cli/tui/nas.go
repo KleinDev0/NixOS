@@ -330,7 +330,7 @@ func (t *nasTab) view(m *model, w, h int) []string {
 		beside = w >= 120 && tableWidth(cols, trs) <= w-47
 	}
 	r := rows[t.cur]
-	return m.masterLayout(out, cols, trs, t.cur, &t.off, func(dw int) []string { return t.detailLines(m, r, dw) }, &t.detail, w, h, beside)
+	return m.masterLayout(out, cols, trs, t.cur, &t.off, func(dw, _ int) []string { return t.detailLines(m, r, dw) }, &t.detail, w, h, beside)
 }
 
 func (m *model) nasLoginNodes() []string {

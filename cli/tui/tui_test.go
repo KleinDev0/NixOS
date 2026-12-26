@@ -139,8 +139,8 @@ func keyMsg(k string) tea.KeyPressMsg {
 	if k == "space" {
 		return tea.KeyPressMsg{Code: tea.KeySpace, Text: " "}
 	}
-	if k == "shift+tab" {
-		return tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift}
+	if s, ok := strings.CutPrefix(k, "shift+"); ok {
+		return tea.KeyPressMsg{Code: named[s], Mod: tea.ModShift}
 	}
 	if strings.HasPrefix(k, "ctrl+") {
 		return tea.KeyPressMsg{Code: rune(k[5]), Mod: tea.ModCtrl}
@@ -855,7 +855,7 @@ func TestAPITokenEntryProbeAndPin(t *testing.T) {
 	// The help pane carries the backend's instructions in full.
 	h.contains("It is never shown", "t test the connection", "h token instructions")
 	h.press("pgdown", "pgdown")
-	h.contains("VM.Audit privilege on /vms", "pgup and pgdn scroll the details")
+	h.contains("VM.Audit privilege on /vms", "shift+↑↓ or [ ] scrolls")
 	h.press("enter")
 	h.update(tea.PasteMsg{Content: secret})
 	h.settle()

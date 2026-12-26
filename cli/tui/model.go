@@ -556,7 +556,25 @@ func (m *model) closeModalWhere(f func(modal) bool) {
 
 // --- keys ---------------------------------------------------------------------
 
+// scrollKey: shift with an arrow, and [ and ], are Page Up and Page Down on
+// every screen. Many keyboards lack those, and some terminals don't report
+// shift with an arrow. While text is typed, [ and ] are characters.
+func (m *model) scrollKey(k tea.KeyPressMsg) tea.KeyPressMsg {
+	typing := m.screen == screenDashboard && m.tab == TabSettings && m.setTab.editing
+	if md := m.topModal(); md != nil {
+		_, typing = md.(interface{ paste(string) })
+	}
+	switch s := k.String(); {
+	case s == "shift+up", s == "[" && !typing:
+		return tea.KeyPressMsg{Code: tea.KeyPgUp}
+	case s == "shift+down", s == "]" && !typing:
+		return tea.KeyPressMsg{Code: tea.KeyPgDown}
+	}
+	return k
+}
+
 func (m *model) onKey(k tea.KeyPressMsg) tea.Cmd {
+	k = m.scrollKey(k)
 	if md := m.topModal(); md != nil {
 		closeIt, cmd := md.key(m, k)
 		if closeIt {
@@ -734,7 +752,9 @@ func (m *model) render() string {
 		lines = m.dashboardView(w, h)
 	}
 	lines = m.th.block(lines, w, h)
-	if md := m.topModal(); md != nil {
+	if q, ok := m.topModal().(*qrModal); ok {
+		lines = m.th.block(q.fullScreen(m, w, h), w, h)
+	} else if md := m.topModal(); md != nil {
 		lines = m.overlay(lines, md, w, h)
 	}
 	return strings.Join(lines, "\n")

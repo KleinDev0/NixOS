@@ -413,7 +413,7 @@ func (t *settingsTab) view(m *model, w, h int) []string {
 	if t.cur >= 0 && t.cur < len(fields) {
 		f = fields[t.cur]
 	}
-	return m.master(out, cols, rows, cursorRow, &t.off, func(dw int) []string { return t.detailLines(m, f, dw) }, &t.detail, w, h)
+	return m.master(out, cols, rows, cursorRow, &t.off, func(dw, _ int) []string { return t.detailLines(m, f, dw) }, &t.detail, w, h)
 }
 
 func (t *settingsTab) fieldState(m *model, f setField) cell {

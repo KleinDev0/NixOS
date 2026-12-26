@@ -48,8 +48,12 @@ func devices(s *state.TLSSnapshot) []device {
 		{name: "Android", phone: true, steps: []string{
 			"Scan the QR code, or open the link, to download the certificate.",
 			"Open Settings and search for \"CA certificate\". It is under Security & privacy, Encryption & credentials, Install a certificate.",
-			"Tap CA certificate, then Install anyway, and choose root.cer.",
-			"Open Trusted credentials, User, and tap Homelab Root CA. " + check,
+			"Android offers several kinds. Tap \"CA certificate\", not \"VPN & app user certificate\" or \"Wi-Fi certificate\": those don't work for this.",
+			"Android warns that your data won't be private. That is expected. Tap Install anyway and choose root.cer.",
+			"Check it: under Trusted credentials, User, Homelab Root CA must be listed. Tap it and compare the SHA-256 fingerprint with the one below. Remove it if they differ.",
+			"Close the browser fully and open it again.",
+			"Open the address with https:// in front. If the browser names Homelab Intermediate CA as the issuer, that is right.",
+			"Repeat this in every user profile that needs it: each one on the phone has its own certificates.",
 			"In Symfonium and Immich, change the server address to the https one. If an app refuses it, keep http, or turn on its option to ignore the certificate.",
 		}},
 		{name: "Windows", steps: []string{
@@ -96,6 +100,9 @@ type certsTab struct {
 	cur    int
 	off    int
 	detail int
+	// qrShown: the selected phone's code is on the screen. The first scroll
+	// down replaces it by a line (qrHidden), so it is never cut off.
+	qrShown, qrHidden bool
 }
 
 // certRow is a setup step or a device.
@@ -193,11 +200,12 @@ func (t *certsTab) view(m *model, w, h int) []string {
 		trs = append(trs, []string{name, st})
 	}
 	r := rows[t.cur]
-	return m.master(out, cols, trs, t.cur, &t.off, func(dw int) []string { return t.detailLines(m, r, dw) }, &t.detail, w, h)
+	return m.master(out, cols, trs, t.cur, &t.off, func(dw, dh int) []string { return t.detailLines(m, r, dw, dh) }, &t.detail, w, h)
 }
 
-func (t *certsTab) detailLines(m *model, r certRow, w int) []string {
+func (t *certsTab) detailLines(m *model, r certRow, w, h int) []string {
 	th := m.th
+	t.qrShown = false
 	if r.step != nil {
 		l := []string{th.title.Render(r.step.Title)}
 		c := m.stepCell(r.step)
@@ -214,14 +222,28 @@ func (t *certsTab) detailLines(m *model, r certRow, w int) []string {
 		}
 		return l
 	}
-	return m.deviceLines(r.dev, w)
+	return t.deviceLines(m, r.dev, w, h)
 }
 
-func (m *model) deviceLines(d *device, w int) []string {
+func (t *certsTab) deviceLines(m *model, d *device, w, h int) []string {
 	th := m.th
 	l := []string{th.title.Render(d.name)}
 	if m.tls.Published != state.Yes {
 		return append(l, wrapIndent(th.glyph(lvUnknown, 0)+" ", "The certificate is not on GitHub yet. Finish the setup steps first.", w)...)
+	}
+	if d.phone {
+		// The code only where all of it is visible: not cut off by the
+		// panel's last line, which says how to scroll, and not behind a window.
+		switch q := m.qrLines(m.tls.CertURL); {
+		case q == nil:
+			l = append(l, th.dim.Render("This terminal can't show a QR code. Open the link instead."))
+		case t.qrHidden, t.detail > 0, len(m.modals) > 0, width(q[0]) > w, len(l)+len(q) > h-1:
+			l = append(l, th.accent.Render("Press enter to show the QR code."))
+		default:
+			l = append(l, q...)
+			t.qrShown = true
+		}
+		l = append(l, "")
 	}
 	for i, s := range d.steps {
 		l = append(l, wrapIndent(fmt.Sprintf("%d. ", i+1), s, w)...)
@@ -235,15 +257,7 @@ func (m *model) deviceLines(d *device, w int) []string {
 	l = append(l, th.dim.Render("Link"))
 	l = append(l, hardWrap(url, w)...)
 	l = append(l, th.dim.Render("SHA-256 fingerprint"))
-	l = append(l, hardWrap(m.tls.Fingerprint, w)...)
-	if d.phone {
-		if q := m.qrLines(url); q == nil {
-			l = append(l, "", th.dim.Render("This terminal can't show a QR code. Open the link instead."))
-		} else if width(q[0]) <= w {
-			l = append(append(l, ""), q...)
-		}
-	}
-	return l
+	return append(l, hardWrap(m.tls.Fingerprint, w)...)
 }
 
 func hardWrap(s string, w int) []string {
@@ -287,7 +301,8 @@ func (m *model) qrLines(text string) []string {
 	return out
 }
 
-// qrModal is the code on its own, for small windows.
+// qrModal is the code on its own. It takes the whole screen, without a
+// frame, so that it fits a window of 80 by 24.
 type qrModal struct{ name, url string }
 
 func (q *qrModal) key(_ *model, k tea.KeyPressMsg) (bool, tea.Cmd) {
@@ -300,13 +315,43 @@ func (q *qrModal) key(_ *model, k tea.KeyPressMsg) (bool, tea.Cmd) {
 
 func (q *qrModal) view(m *model, w int) (string, []string, []hint) {
 	l := m.qrLines(q.url)
-	switch {
-	case l == nil:
-		l = append([]string{"This terminal can't show a QR code. Open this link instead:", ""}, hardWrap(q.url, w)...)
-	case len(l) > m.h-6 || width(l[0]) > w:
-		l = append([]string{"The window is too small for the QR code. Make it taller, or open this link:", ""}, hardWrap(q.url, w)...)
+	say := ""
+	if l == nil {
+		say = "This terminal can't show a QR code. Open this link instead:"
+	} else {
+		var need []string
+		if n := len(l) + 2 - m.h; n > 0 {
+			need = append(need, fmt.Sprintf("%d %s taller", n, plural(n, "line", "lines")))
+		}
+		if n := width(l[0]) - w; n > 0 {
+			need = append(need, fmt.Sprintf("%d %s wider", n, plural(n, "column", "columns")))
+		}
+		if len(need) > 0 {
+			say = "The window is too small for the QR code. Make it " + strings.Join(need, " and ") + ", or open this link:"
+		}
+	}
+	if say != "" {
+		l = append(wrapLines(say, w), hardWrap(q.url, w)...)
 	}
 	return "Root certificate for " + q.name, l, []hint{{"esc", "close"}}
+}
+
+// fullScreen: a line for the title, the code in the middle, a line for the
+// key.
+func (q *qrModal) fullScreen(m *model, w, h int) []string {
+	title, body, hints := q.view(m, w)
+	wide := 0
+	for _, l := range body {
+		wide = max(wide, width(l))
+	}
+	out := []string{m.th.title.Render(title)}
+	for i := 0; i < (h-2-len(body))/2; i++ {
+		out = append(out, "")
+	}
+	for _, l := range body {
+		out = append(out, strings.Repeat(" ", (w-wide)/2)+l)
+	}
+	return append(m.th.block(out, w, h-1), m.footer(w, hints))
 }
 
 func (t *certsTab) hints(m *model) []hint {
@@ -321,7 +366,7 @@ func (t *certsTab) hints(m *model) []hint {
 		switch r := rows[t.cur]; {
 		case r.step != nil && m.stepCell(r.step).l == lvWarn:
 			hs = append(hs, hint{"enter", "do this step"})
-		case r.dev != nil && r.dev.phone && m.tls.Published == state.Yes:
+		case r.dev != nil && r.dev.phone && m.tls.Published == state.Yes && m.qrLines(m.tls.CertURL) != nil:
 			hs = append(hs, hint{"enter", "show the QR code"})
 		}
 	}
@@ -335,6 +380,7 @@ func (t *certsTab) key(m *model, k tea.KeyPressMsg) tea.Cmd {
 	rows := m.certRows()
 	move := func(to int) tea.Cmd {
 		t.cur, t.detail = max(0, min(to, len(rows)-1)), 0
+		t.qrHidden = false
 		return nil
 	}
 	switch k.String() {
@@ -347,9 +393,16 @@ func (t *certsTab) key(m *model, k tea.KeyPressMsg) tea.Cmd {
 	case "end":
 		return move(len(rows) - 1)
 	case "pgdown":
+		if t.qrShown {
+			t.qrHidden = true
+			return nil
+		}
 		t.detail += 5
 		return nil
 	case "pgup":
+		if t.detail == 0 {
+			t.qrHidden = false
+		}
 		t.detail = max(0, t.detail-5)
 		return nil
 	case "r":

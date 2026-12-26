@@ -25,9 +25,11 @@ summary of each tab, so the overall state is visible wherever you are.
 | **3 NAS** | every data source: whether the NAS exports it, its state on each node (unit, mount, marker), and the containers that use it | `a` repair this one, `A` repair all, `e` change its export path |
 | **4 Settings** | your local settings, with validation, and the optional Proxmox API token | `enter` edit, `s` save, `u` undo, `t` test the API connection, `h` token instructions |
 
-Everywhere: `1`–`4` or `tab` switch tabs, `r` reads everything again, `c` logs
+Everywhere: `1`–`5` or `tab` switch tabs, `shift+↑` and `shift+↓` scroll whatever is
+longer than its panel (the details, a plan, its output, the help), `r` reads everything again, `c` logs
 in to a node that needs it, `p` shows the running plan (or the last result),
-`?` shows all keys, `q` quits.
+`?` shows all keys, `q` quits. `[` and `]` scroll too, for terminals that don't report
+`shift` with an arrow, and so do Page Up and Page Down.
 
 **Looking never changes anything.** Every change, to Proton Pass, to a node or
 to a container, is first shown as a **plan**: what will happen, step by step,
@@ -708,7 +710,8 @@ you accept first:
    step refuses and names them.
 6. **Turn on HTTPS** for each service: an ordinary update of the container.
 
-Below the steps are instructions per device, with a QR code for phones.
+Below the steps are instructions per device. For a phone, the QR code is above them when
+all of it fits; `enter` shows it on the whole screen, which works from 80 by 24.
 
 **What connects to what.** `ca` is on the certificate network only: no tailnet, no
 internet, no SSH, port 443 open. Reach it with `pct enter`. Services ask it for

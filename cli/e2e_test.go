@@ -1288,6 +1288,25 @@ func TestE2E(t *testing.T) {
 		e.afterRun(s)
 	})
 
+	// What terminals send for shift with an arrow, and the keys for those that
+	// send nothing special.
+	t.Run("dashboard: scrolling without Page Up and Page Down", func(t *testing.T) {
+		e.t = t
+		s := e.startUI([]string{"STUB_ALLOW_BATCH_MASTER=1"})
+		s.waitScreen("1 Hosts", "headscale", "read over SSH")
+		s.keys("?")
+		s.waitScreen("(lines 1 to")
+		for _, k := range [][2]string{{"\x1b[1;2B", "\x1b[1;2A"}, {"]", "["}} {
+			s.keys(k[0])
+			s.waitScreen("(lines 6 to")
+			s.keys(k[1])
+			s.waitScreen("(lines 1 to")
+		}
+		s.keys("esc")
+		s.quitUI()
+		e.afterRun(s)
+	})
+
 	t.Run("dashboard: SIGTERM restores the terminal and cleans up", func(t *testing.T) {
 		e.t = t
 		s := e.startUI([]string{"STUB_ALLOW_BATCH_MASTER=1"})

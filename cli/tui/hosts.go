@@ -358,7 +358,7 @@ func (t *hostsTab) view(m *model, w, h int) []string {
 		return out
 	}
 	hs, _ := t.host(m)
-	return m.master(out, cols, rows, t.cur, &t.off, func(dw int) []string { return t.detailLines(m, hs, dw) }, &t.detail, w, h)
+	return m.master(out, cols, rows, t.cur, &t.off, func(dw, _ int) []string { return t.detailLines(m, hs, dw) }, &t.detail, w, h)
 }
 
 // scrollDetail clips detail lines to h, starting at *off, and says when
@@ -379,14 +379,15 @@ func scrollDetail(th theme, lines []string, off *int, h int) []string {
 	}
 	vis := append([]string(nil), lines[*off:*off+h-1]...)
 	rest := len(lines) - *off - (h - 1)
-	more := ""
+	// Short enough for the narrowest panel, 44 cells.
+	more := fmt.Sprintf("%d more %s: ", rest, plural(rest, "line", "lines"))
 	switch {
 	case rest > 0 && *off > 0:
-		more = fmt.Sprintf("%d more %s below; pgup and pgdn scroll the details", rest, plural(rest, "line", "lines"))
+		more += th.scrollKeys() + " or [ ] scrolls"
 	case rest > 0:
-		more = fmt.Sprintf("%d more %s below; pgdn scrolls the details", rest, plural(rest, "line", "lines"))
+		more += "shift+" + th.arrowDown() + " or ] scrolls down"
 	default:
-		more = "pgup scrolls the details back up"
+		more = "shift+" + th.arrowUp() + " or [ scrolls back up"
 	}
 	return append(vis, th.dim.Render(more))
 }

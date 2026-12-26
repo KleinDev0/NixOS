@@ -103,7 +103,17 @@ func TestCertsDevices(t *testing.T) {
 	for i := 0; i < 7; i++ {
 		h.press("down")
 	}
-	h.contains("Android", "1. Scan the QR code", "5. In Symfonium and Immich", "█")
+	h.contains("Android", "1. Scan the QR code", "9. In Symfonium and Immich", "█")
+	// The mistakes that are easy to make on Android.
+	for _, want := range []string{
+		`Tap "CA certificate", not "VPN & app user certificate" or "Wi-Fi certificate"`, "That is expected.",
+		"under Trusted credentials, User, Homelab Root CA must be listed", "Close the browser fully", "https:// in front",
+		"Homelab Intermediate CA as the issuer", "each one on the phone has its own certificates",
+	} {
+		if !strings.Contains(strings.Join(devices(&h.m.tls)[0].steps, "\n"), want) {
+			t.Errorf("the Android steps don't say %q", want)
+		}
+	}
 	for _, d := range []string{"Android", "Windows", "NixOS", "Other Linux", "Firefox", "Mac", "iPhone and iPad"} {
 		h.contains(d, "1. ", "SHA-256 fingerprint")
 		if s := flat(); !strings.Contains(s, fakebackend.FakeRootFP[len(fakebackend.FakeRootFP)-8:]) {
@@ -116,13 +126,6 @@ func TestCertsDevices(t *testing.T) {
 
 func TestQRCode(t *testing.T) {
 	h := newHarness(t, fakebackend.Options{TLSDone: 7}, 80, 24, Options{Tab: TabCerts})
-	for i := 0; i < 7; i++ {
-		h.press("down")
-	}
-	h.press("enter")
-	h.contains("The window is too small for the QR code", fakebackend.FakeCertURL)
-	h.press("esc")
-
 	q := h.m.qrLines(fakebackend.FakeCertURL)
 	if len(q) == 0 {
 		t.Fatal("no QR code")

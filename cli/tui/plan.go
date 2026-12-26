@@ -188,7 +188,7 @@ func (m *model) reviewView(w, h int) []string {
 	if r.canRun() {
 		hs = append(hs, hint{"y", "accept and run"})
 	}
-	hs = append(hs, hint{"esc", "go back"}, hint{m.th.arrows() + " pgup pgdn", "scroll"}, hint{"?", "help"})
+	hs = append(hs, hint{"esc", "go back"}, hint{m.th.arrows() + " " + m.th.scrollKeys(), "scroll"}, hint{"?", "help"})
 	foot := m.footerLines(w, hs, 2)
 	title := "Review the plan: " + r.plan.Title
 	out := []string{m.th.trunc(m.th.title.Render(title), w), m.th.hline(w)}
@@ -563,7 +563,7 @@ func (m *model) runView(w, h int) []string {
 	} else {
 		hs = append(hs, hint{"esc", "hide this; the plan keeps running"}, hint{"ctrl+c", "stop the plan"})
 	}
-	hs = append(hs, hint{th.arrows() + " pgup pgdn", "scroll the output"}, hint{"end", "follow the end"}, hint{"?", "help"})
+	hs = append(hs, hint{th.arrows() + " " + th.scrollKeys(), "scroll the output"}, hint{"end", "follow the end"}, hint{"?", "help"})
 	foot := m.footerLines(w, hs, 2)
 
 	// The raw output.

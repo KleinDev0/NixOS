@@ -169,21 +169,22 @@ func split(w, natural, minDetail int) (tw, dw int) {
 
 // master lays out a table with the selected row's details: beside it on a
 // wide terminal, under it otherwise. out holds the lines above the table.
-func (m *model) master(out []string, cols []column, rows [][]string, cur int, off *int, detail func(w int) []string, doff *int, w, h int) []string {
+// detail gets the size of the panel its lines are shown in.
+func (m *model) master(out []string, cols []column, rows [][]string, cur int, off *int, detail func(w, h int) []string, doff *int, w, h int) []string {
 	return m.masterLayout(out, cols, rows, cur, off, detail, doff, w, h, w >= 120 && tableWidth(cols, rows) <= w-47)
 }
 
-func (m *model) masterLayout(out []string, cols []column, rows [][]string, cur int, off *int, detail func(w int) []string, doff *int, w, h int, beside bool) []string {
+func (m *model) masterLayout(out []string, cols []column, rows [][]string, cur int, off *int, detail func(w, h int) []string, doff *int, w, h int, beside bool) []string {
 	th := m.th
 	remaining := h - len(out)
 	if beside {
 		tw, dw := split(w, tableWidth(cols, rows), 44)
 		table := th.tableView(cols, rows, tw, remaining, cur, off)
-		d := scrollDetail(th, detail(dw), doff, remaining)
+		d := scrollDetail(th, detail(dw, remaining), doff, remaining)
 		return append(out, th.sideBySide(table, tw, d, dw, remaining)...)
 	}
 	tableH := min(len(rows)+1, max(4, remaining-max(8, remaining*40/100)))
 	out = append(out, th.tableView(cols, rows, w, tableH, cur, off)...)
 	out = append(out, th.hline(w))
-	return append(out, scrollDetail(th, detail(w), doff, h-len(out))...)
+	return append(out, scrollDetail(th, detail(w, h-len(out)), doff, h-len(out))...)
 }

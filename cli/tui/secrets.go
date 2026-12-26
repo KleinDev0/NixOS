@@ -257,7 +257,7 @@ func (t *secretsTab) view(m *model, w, h int) []string {
 		trs = append(trs, []string{name, st, th.dim.Render(used)})
 	}
 	r := rows[t.cur]
-	return m.master(out, cols, trs, t.cur, &t.off, func(dw int) []string { return t.detailLines(m, r, dw) }, &t.detail, w, h)
+	return m.master(out, cols, trs, t.cur, &t.off, func(dw, _ int) []string { return t.detailLines(m, r, dw) }, &t.detail, w, h)
 }
 
 func (t *secretsTab) detailLines(m *model, r secRow, w int) []string {

@@ -295,6 +295,9 @@ func (t theme) arrows() string {
 	return "↑↓"
 }
 
+// scrollKeys names the keys that scroll, see model.scrollKey.
+func (t theme) scrollKeys() string { return "shift+" + t.arrows() }
+
 // wrapHelp wraps instructions that may hold commands. A line indented by
 // two or more spaces is preformatted (a command, usually): it is only
 // broken at spaces, and every broken line ends in " \" so that what is

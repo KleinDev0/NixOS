@@ -237,7 +237,7 @@ func (hm *helpModal) view(m *model, w int) (string, []string, []hint) {
 	th := m.th
 	var l []string
 	sec := func(s string) { l = append(l, "", th.bold.Render(s)) }
-	row := func(k, d string) { l = append(l, wrapIndent("  "+th.fit(th.keyStyle.Render(k), 12)+" ", d, w)...) }
+	row := func(k, d string) { l = append(l, wrapIndent("  "+th.fit(th.keyStyle.Render(k), 13)+" ", d, w)...) }
 	l = append(l, wrapLines("Changes to nodes and containers are shown as a plan first, and only run when you press y.", w)...)
 	switch {
 	case m.screen == screenReview:
@@ -300,7 +300,7 @@ func (hm *helpModal) view(m *model, w int) (string, []string, []hint) {
 	row("1 2 3 4 5", "switch to the Hosts, Secrets, NAS, Settings or Certs tab")
 	row("tab", "next tab (shift+tab goes back)")
 	row(th.arrowUp()+" "+th.arrowDown(), "move the selection")
-	row("pgup pgdn", "scroll the details of the selected row")
+	row(th.scrollKeys(), "scroll the details, a plan, its output or a window like this one ([ and ], or pgup and pgdn, do the same)")
 	row("r", "read everything again")
 	row("p", "show the progress of the running or last plan")
 	row("q", "quit")
