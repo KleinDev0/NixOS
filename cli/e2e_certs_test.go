@@ -267,13 +267,13 @@ func TestE2ECerts(t *testing.T) {
 		plain := readFile(t, file)
 		var it e2eItem
 		readJSONFile(t, file, &it)
-		it.Fields = append(it.Fields, map[string]string{"name": "HEADSCALE_OIDC_CLIENT_ID", "type": "hidden", "value": e2eOIDC})
+		it.Fields = append(it.Fields, map[string]string{"name": "HEADSCALE_FROM_ANOTHER_BRANCH", "type": "hidden", "value": e2eOIDC})
 		writeJSONFile(t, file, it)
 		with := readFile(t, file)
 
 		// Logged in: the plan already names the field and can't be accepted.
 		p, err = b.PlanTLS(ctx, state.TLSNames)
-		if err != nil || p.Run != nil || !strings.Contains(strings.Join(p.Blockers, " "), "HEADSCALE_OIDC_CLIENT_ID") {
+		if err != nil || p.Run != nil || !strings.Contains(strings.Join(p.Blockers, " "), "HEADSCALE_FROM_ANOTHER_BRANCH") {
 			t.Fatalf("plan: %q %v", p.Blockers, err)
 		}
 		// Not logged in: it says what it will check, and then does.
@@ -285,7 +285,7 @@ func TestE2ECerts(t *testing.T) {
 		login()
 		env := filepath.Join(e.stub, "ctfs", "100", "var/lib/secrets/headscale.env")
 		envBefore := readFile(t, env)
-		if err := p.Run(ctx, &recProgress{}); err == nil || !strings.Contains(err.Error(), "HEADSCALE_OIDC_CLIENT_ID") {
+		if err := p.Run(ctx, &recProgress{}); err == nil || !strings.Contains(err.Error(), "HEADSCALE_FROM_ANOTHER_BRANCH") {
 			t.Fatalf("run: %v", err)
 		}
 		if f, _ := e.vaultItem("headscale-headscale"); f != file || readFile(t, file) != with || readFile(t, env) != envBefore {

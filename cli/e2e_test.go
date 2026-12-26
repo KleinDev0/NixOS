@@ -301,6 +301,12 @@ func setupEnv(t *testing.T) *env {
 	for _, p := range []string{"flake.nix", "hosts", "secrets"} {
 		run(t, ".", "cp", "-r", filepath.Join("..", p), e.repo)
 	}
+	// The made-up cluster has four hosts; authentik would be a fifth.
+	for _, d := range []string{"hosts", "secrets"} {
+		if err := os.RemoveAll(filepath.Join(e.repo, d, "authentik")); err != nil {
+			t.Fatal(err)
+		}
+	}
 	// The fixture NAS has two datasets; headscale's nightly copy is a third.
 	hc := filepath.Join(e.repo, "hosts", "headscale", "container.conf")
 	writeFile(t, hc, strings.Replace(readFile(t, hc), "\nMP0=", "\n#MP0=", 1))
@@ -375,7 +381,8 @@ func setupEnv(t *testing.T) *env {
 	}
 	item("item-1", "admin-ssh", "ADMIN_SSH_KEY", e2eAdminKey)
 	item("item-2", "music-navidrome", "ND_PASSWORDENCRYPTIONKEY", e2eNDKey)
-	item("item-3", "headscale-headscale", "HEADSCALE_SERVER_URL", "https://hs.example.invalid", "HEADSCALE_DNS_BASE_DOMAIN", e2eDNSBase)
+	item("item-3", "headscale-headscale", "HEADSCALE_SERVER_URL", "https://hs.example.invalid", "HEADSCALE_DNS_BASE_DOMAIN", e2eDNSBase,
+		"HEADSCALE_OIDC_ISSUER", "https://login.example.invalid/application/o/headscale/", "HEADSCALE_OIDC_CLIENT_ID", "e2e-client", "HEADSCALE_OIDC_CLIENT_SECRET", "e2e-client-secret")
 	item("item-5", "ca-step-ca-keys", intKeyField, caKey)
 	item("item-4", "headscale-newt", "PANGOLIN_ENDPOINT", "https://pg.example.invalid", "NEWT_ID", e2eNewtID)
 
@@ -1227,13 +1234,13 @@ func TestE2E(t *testing.T) {
 	t.Run("dashboard: secrets checked with a viewer token, then quit cleanly", func(t *testing.T) {
 		e.t = t
 		s := e.startUI([]string{"STUB_ALLOW_BATCH_MASTER=1"}, "secrets")
-		s.waitScreen("2 Secrets", "Not checked yet. Press c", "NEWT_SECRET")
+		s.waitScreen("2 Secrets", "Not checked yet. Press c", "HEADSCALE_OIDC_ISSUER")
 		s.keys("c")
 		s.waitScreen("Log in to Proton Pass", "Open the link it prints")
 		s.keys("t")
 		s.waitScreen("Proton Pass viewer token", "pass-cli pat create")
 		s.keys(e2eViewer, "enter")
-		s.waitScreen("Logged in to Proton Pass with a viewer token", "Checked 8 fields", "8 present")
+		s.waitScreen("Logged in to Proton Pass with a viewer token", "Checked 11 fields", "11 present")
 		if strings.Contains(s.output(), e2eViewer) {
 			t.Fatal("the token reached the terminal")
 		}
@@ -1279,7 +1286,7 @@ func TestE2E(t *testing.T) {
 			time.Sleep(10 * time.Millisecond)
 		}
 		s.master.Write([]byte(e2eExtra + "\n"))
-		s.waitScreen("Checked 8 fields", "8 present", "logged in as editor")
+		s.waitScreen("Checked 11 fields", "11 present", "logged in as editor")
 		s.keys("end", "e")
 		s.waitScreen("Set ND_PASSWORDENCRYPTIONKEY")
 		s.keys("ctrl+g")
