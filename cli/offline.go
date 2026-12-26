@@ -28,11 +28,34 @@ var reStorePath = regexp.MustCompile(`^/nix/store/[0-9a-z]{32}-[A-Za-z0-9+._?=-]
 
 func offline(c ContainerConf) bool { return c["OFFLINE"] == "yes" }
 
-func offlineSteps(h string) []state.PlanStep {
-	return []state.PlanStep{
-		{Target: "This machine", Action: "Build " + h + "'s system", Detail: "With the latest stable packages. The container has no internet, so it can't do this itself."},
-		{Target: h, Action: "Copy the system in and switch to it", Detail: "Through Proxmox; the container needs no network for it."},
+// offlineBuildStep comes before anything on Proxmox changes, so a build that
+// fails leaves nothing half-made.
+func offlineBuildStep(h string) state.PlanStep {
+	return state.PlanStep{Target: "This machine", Action: "Build " + h + "'s system", Detail: "With the latest stable packages. The container has no internet, so it can't do this itself."}
+}
+
+func offlineSwitchStep(h string) state.PlanStep {
+	return state.PlanStep{Target: h, Action: "Copy the system in and switch to it", Detail: "Through Proxmox; the container needs no network for it."}
+}
+
+// buildOffline builds the systems of the offline ones among the hosts, while
+// the connection to the node stays open.
+func buildOffline(r *Repo, cl *Cluster, src rebuildSource, node string, hosts []string, confs map[string]ContainerConf) (map[string]string, error) {
+	systems := map[string]string{}
+	for _, h := range hosts {
+		if !offline(confs[h]) {
+			continue
+		}
+		stepf("Building %s's system on this machine", h)
+		stop := cl.keepAlive(node)
+		out, err := buildHere(r, src, h)
+		stop()
+		if err != nil {
+			return nil, err
+		}
+		systems[h] = out
 	}
+	return systems, nil
 }
 
 // waitShell waits until commands can run in a container that has no network
@@ -58,14 +81,11 @@ func waitReady(cl *Cluster, vmid string, c ContainerConf) error {
 	return waitDNS(cl, vmid)
 }
 
-// switchCT gives the container the repo's configuration.
-func switchCT(r *Repo, cl *Cluster, src rebuildSource, host, vmid string, c ContainerConf) error {
+// switchCT gives the container the repo's configuration. out: the system
+// buildOffline made for an offline host.
+func switchCT(r *Repo, cl *Cluster, src rebuildSource, host, vmid string, c ContainerConf, out string) error {
 	if !offline(c) {
 		return rebuildCT(r, cl, src, host, vmid)
-	}
-	out, err := buildHere(r, src, host)
-	if err != nil {
-		return err
 	}
 	if err := copyClosure(cl, vmid, out); err != nil {
 		return err

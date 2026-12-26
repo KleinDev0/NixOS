@@ -680,9 +680,12 @@ you accept first:
 2. **Make the root certificate**: the keys are made in memory and stored in Proton Pass.
    This needs the browser login. The public certificates are committed to `certs/`.
 3. **Put it on GitHub**: pushes `main`. Hosts and devices get the certificate from there.
-4. **Set up the CA container**.
+4. **Set up the CA container**. Its system is built on your dev box first, so a build that
+   fails leaves nothing behind.
 5. **Use the domain on the tailnet**: sets Headscale's `HEADSCALE_DNS_BASE_DOMAIN`. Full
-   tailnet names change; machines stay joined.
+   tailnet names change; machines stay joined. Saving an item keeps only the fields the
+   templates in your checkout have. If the item has others (from another branch, say), this
+   step refuses and names them.
 6. **Turn on HTTPS** for each service: an ordinary update of the container.
 
 Below the steps are instructions per device, with a QR code for phones.
@@ -700,7 +703,8 @@ shows a certificate that ends within 14 days.
 **What doesn't.**
 
 - `ca` has no internet, so it can't upgrade itself. Update it on the Hosts tab (`u`) every
-  month or so. nixlxc builds it on your dev box with the latest stable packages.
+  month or so. nixlxc builds it on your dev box with the latest stable packages. If its
+  certificate changed, the update sends the new key too and needs a Proton Pass login.
 - The intermediate lasts 2 years. The tab says when it is due: press `i`, then do the
   steps that are open again. Devices need no change.
 - The root lasts 10 years. A new one has to be installed on every device.
@@ -710,7 +714,9 @@ steps again. The root is limited to its domain, so this makes a new root, and ev
 device needs that one.
 
 **Adding a service.** Give the host an address in `certs/settings.json`, set
-`site.https.port` in its `default.nix`, push, and do its step on the Certs tab.
+`site.https.port` in its `default.nix`, push, and do its step on the Certs tab. The CA has to
+know the service's name, so step 4 is open again too. The same goes for a service whose
+tailnet name changes.
 
 ### Getting into a container without the tailnet
 

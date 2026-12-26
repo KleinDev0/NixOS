@@ -126,7 +126,7 @@ func testBackendInProcess(t *testing.T, e *env) {
 	ctx := context.Background()
 
 	inv, err := b.Inventory()
-	if err != nil || len(inv.Hosts) != 3 || strings.Join(inv.NASApps, " ") != "immich navidrome" {
+	if err != nil || len(inv.Hosts) != 4 || strings.Join(inv.NASApps, " ") != "immich navidrome" {
 		t.Fatalf("inventory: %+v %v", inv, err)
 	}
 	st, err := b.Settings()
@@ -149,7 +149,7 @@ func testBackendInProcess(t *testing.T, e *env) {
 	if cerr != nil || nerr != nil {
 		t.Fatalf("reads: %v / %v", cerr, nerr)
 	}
-	if cs.EntryNode != "pve1" || len(cs.Hosts) != 3 {
+	if cs.EntryNode != "pve1" || len(cs.Hosts) != 4 {
 		t.Errorf("cluster: %+v", cs)
 	}
 	for _, h := range cs.Hosts {
@@ -229,7 +229,7 @@ func testBackendInProcess(t *testing.T, e *env) {
 
 	// Secrets: inventory without a session, then a viewer audit.
 	inv2, err := b.SecretsInventory()
-	if err != nil || len(inv2) != 4 || inv2[0].State != state.ItemUnchecked {
+	if err != nil || len(inv2) != 5 || inv2[0].State != state.ItemUnchecked {
 		t.Errorf("secrets inventory: %+v %v", inv2, err)
 	}
 	if _, err := b.AuditSecrets(ctx); err == nil {
@@ -454,7 +454,7 @@ func testBackendAPI(t *testing.T, e *env) {
 	if n := sshCalls() - before; n != 0 {
 		t.Errorf("the API read ran ssh %d time(s)", n)
 	}
-	if cs.Transport != state.TransportAPI || cs.EntryNode != "pve1" || len(cs.Hosts) != 3 || len(cs.Nodes) != 3 || cs.TransportNote != "" {
+	if cs.Transport != state.TransportAPI || cs.EntryNode != "pve1" || len(cs.Hosts) != 4 || len(cs.Nodes) != 3 || cs.TransportNote != "" {
 		t.Errorf("snapshot: %+v", cs)
 	}
 	for _, h := range cs.Hosts {

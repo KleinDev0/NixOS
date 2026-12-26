@@ -1,6 +1,7 @@
 // Command stub emulates the external programs nixlxc drives, for the e2e
 // test: ssh, pct, pvesh, pvesm, pass-cli, hostname, mountpoint, findmnt,
-// touch, showmount, systemd-escape, systemctl, mount.nfs, and a git wrapper.
+// touch, showmount, systemd-escape, systemctl, mount.nfs, nix, nix-store, and
+// a git wrapper.
 // It is installed under each of those names (symlinks) and dispatches on
 // argv[0].
 //
@@ -52,6 +53,8 @@ func main() {
 		}
 	case "nix":
 		code = nix(args)
+	case "nix-store":
+		code = nixStore(args)
 	case "pass-cli":
 		code = pass(args)
 	case "hostname":
@@ -242,6 +245,12 @@ loop:
 		return 255
 	}
 	mfile := filepath.Join(dir, "masters", node)
+	if ctl == "check" {
+		if _, err := os.Stat(mfile); err != nil {
+			return 255
+		}
+		return 0
+	}
 	if ctl == "exit" {
 		os.Remove(mfile)
 		return 0
@@ -328,6 +337,9 @@ func loadCT(id string) (ct, bool) {
 }
 
 func pvesh(args []string) int {
+	if code, ok := pveshSDN(args); ok {
+		return code
+	}
 	switch strings.Join(args, " ") {
 	case "get /cluster/resources --type vm --output-format json":
 		res := []map[string]any{{"type": "qemu", "vmid": 900, "name": "music", "node": "pve2", "status": "running", "id": "qemu/900"}}
@@ -394,7 +406,7 @@ func pvesm(args []string) int {
 // nix: `nix build .#lxc-template` prints a directory with an image in it.
 func nix(args []string) int {
 	if args[len(args)-1] != ".#lxc-template" {
-		return die("nix: unexpected %v", args)
+		return nixBuild(args)
 	}
 	out := filepath.Join(dir, "nixout")
 	os.MkdirAll(filepath.Join(out, "tarball"), 0o700)
@@ -505,6 +517,12 @@ var reAuthKey = regexp.MustCompile(`--auth-key=file:(\S+)`)
 
 func inContainer(c ct, id, inner string) int {
 	appendLine("ctexec.log", map[string]any{"vmid": id, "name": c.Name, "cmd": inner})
+	if code, ok := inContainerCerts(c, id, inner); ok {
+		return code
+	}
+	if c.Name == "ca" && (strings.Contains(inner, "tailscale") || strings.Contains(inner, "getent") || strings.Contains(inner, "nixos-rebuild")) {
+		return die("the CA has no tailnet, DNS or internet: %s", inner)
+	}
 	switch {
 	case inner == "getent hosts github.com && getent hosts cache.nixos.org":
 	case inner == "install -d -m 0700 -o root -g root /var/lib/secrets":
@@ -537,9 +555,13 @@ func inContainer(c ct, id, inner string) int {
 		if os.Getenv("STUB_ADMIN_FAIL") == "1" || !strings.HasPrefix(string(b), "ADMIN_SSH_KEY=ssh-") {
 			return 1
 		}
+	case inner == "systemctl restart headscale.service":
+		if v := envValue(id, "headscale", "HEADSCALE_DNS_BASE_DOMAIN"); v == strings.ToLower(v) && v != "" {
+			os.WriteFile(filepath.Join(dir, "tailnet-domain"), []byte(v), 0o600)
+		}
 	case strings.HasPrefix(inner, "systemctl restart "):
 	case inner == "tailscale status --json --peers=false":
-		fmt.Printf(`{"BackendState":%q,"Self":{"DNSName":"%s.tailnet.invalid."}}`+"\n", tsState(id), c.Name)
+		fmt.Printf(`{"BackendState":%q,"Self":{"DNSName":"%s.%s."}}`+"\n", tsState(id), c.Name, tailnetDomain())
 	case strings.HasPrefix(inner, "tr -d '\\n' </etc/nixlxc/host.json"):
 		b, _ := os.ReadFile(ctfs(id, "/etc/nixlxc/host.json"))
 		fmt.Printf("%s\ntcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:((\"sshd\",pid=3,fd=6))\ntcp LISTEN 0 128 *:4533 *:* users:((\"navidrome\",pid=4,fd=6))\n--units\n3\tsshd.service\tSSH Daemon\n4\tnavidrome.service\tNavidrome Media Server\n", b)
@@ -691,6 +713,19 @@ func pass(args []string) int {
 		return ""
 	}
 	switch {
+	case args[0] == "vault" && len(args) > 1 && args[1] == "list":
+		var names []string
+		b, _ := os.ReadFile(filepath.Join(dir, "vaults"))
+		var vs []map[string]string
+		for _, n := range append(append(names, "PassCLI"), strings.Fields(string(b))...) {
+			vs = append(vs, map[string]string{"name": n, "share_id": "share-1"})
+		}
+		out, _ := json.Marshal(map[string]any{"vaults": vs})
+		fmt.Println(string(out))
+	case args[0] == "vault" && len(args) == 4 && args[1] == "create" && args[2] == "--name" && role == "editor":
+		f, _ := os.OpenFile(filepath.Join(dir, "vaults"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		fmt.Fprintln(f, args[3])
+		f.Close()
 	case args[0] == "info":
 	case args[0] == "inject":
 		in, err := os.ReadFile(flag("--in-file"))
@@ -821,8 +856,8 @@ func git(args []string) int {
 
 var reCTConfig = regexp.MustCompile(`^get /nodes/([a-z0-9-]+)/lxc/([0-9]+)/config --output-format json$`)
 
-// ctConfig: the container's config, with the mpN entries and the console mode
-// it was created with or was given later.
+// ctConfig: the container's config, with the mpN entries, the second network card
+// and the console mode it was created with or was given later.
 func ctConfig(node, id string) int {
 	c, ok := loadCT(id)
 	if !ok || c.Node != node {
@@ -835,6 +870,9 @@ func ctConfig(node, id string) int {
 	for i, a := range args {
 		if (strings.HasPrefix(a, "--mp") || a == "--cmode") && i+1 < len(args) {
 			cfg[strings.TrimPrefix(a, "--")] = args[i+1]
+		}
+		if a == "--net1" && i+1 < len(args) { // Proxmox adds these two itself
+			cfg["net1"] = args[i+1] + ",hwaddr=BC:24:11:00:00:01,type=veth"
 		}
 	}
 	b, _ := json.Marshal(cfg)

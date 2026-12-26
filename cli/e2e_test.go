@@ -149,6 +149,21 @@ func (e *env) launch(scr *vscreen, extraEnv []string, args ...string) *session {
 		}
 		close(ss.done)
 	}()
+	// A test that fails half-way leaves its nixlxc running. Stop it, or its
+	// private directory fails every later test as well.
+	t.Cleanup(func() {
+		select {
+		case <-ss.done:
+			return
+		default:
+		}
+		cmd.Process.Signal(syscall.SIGTERM)
+		select {
+		case <-ss.done:
+		case <-time.After(10 * time.Second):
+			cmd.Process.Kill()
+		}
+	})
 	return ss
 }
 
@@ -264,7 +279,7 @@ func setupEnv(t *testing.T) *env {
 	run(t, ".", "go", "build", "-o", e.bin, ".")
 	binDir := filepath.Join(work, "bin")
 	run(t, ".", "go", "build", "-o", filepath.Join(binDir, "stub"), "./testdata/stub")
-	for _, n := range []string{"ssh", "pct", "pvesh", "pvesm", "vzdump", "nix", "pass-cli", "hostname", "mountpoint", "systemd-escape", "systemctl", "mount.nfs", "git", "findmnt", "touch", "showmount"} {
+	for _, n := range []string{"ssh", "pct", "pvesh", "pvesm", "vzdump", "nix", "nix-store", "pass-cli", "hostname", "mountpoint", "systemd-escape", "systemctl", "mount.nfs", "git", "findmnt", "touch", "showmount"} {
 		if err := os.Symlink("stub", filepath.Join(binDir, n)); err != nil {
 			t.Fatal(err)
 		}
@@ -295,6 +310,31 @@ func setupEnv(t *testing.T) *env {
 	// The names and ports set on the real hosts would show up in the forms.
 	mc := filepath.Join(e.repo, "hosts", "music", "container.conf")
 	writeFile(t, mc, regexp.MustCompile(`(?m)^(TAILNET_NAME|WEB_PORT)=.*\n`).ReplaceAllString(readFile(t, mc), ""))
+	// The certificates' setup is done up to its third step: the network, the
+	// keys and the public certificates are there, and pushed. The CA itself
+	// is not deployed.
+	writeFile(t, filepath.Join(e.repo, tlsSettingsFile), readFile(t, filepath.Join("..", tlsSettingsFile)))
+	tls, err := (&Repo{Root: e.repo}).tlsSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys, err := newCAKeys(tls.Domain, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(e.repo, rootPEMFile), string(certPEM(keys.rootCert)))
+	writeFile(t, filepath.Join(e.repo, rootDERFile), string(keys.rootCert.Raw))
+	writeFile(t, filepath.Join(e.repo, intermediateFile), string(certPEM(keys.intCert)))
+	caKey, err := encodeKey(keys.intKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeJSONFile(t, filepath.Join(e.stub, "sdn.json"), map[string]any{"applied": true,
+		"zones": []any{map[string]any{"zone": tls.Zone, "type": "vxlan", "mtu": tls.MTU, "peers": "192.0.2.11,192.0.2.12,192.0.2.13"}},
+		"vnets": []any{map[string]any{"vnet": tls.Bridge, "zone": tls.Zone, "tag": tls.Tag}}})
+	for _, n := range []string{"pve1", "pve2"} {
+		os.MkdirAll(filepath.Join(e.stub, "nodes", n, "net", tls.Bridge), 0o700)
+	}
 	run(t, work, realGit, "init", "-q", "--bare", "origin.git")
 	run(t, e.repo, realGit, "init", "-q", "-b", "main")
 	run(t, e.repo, realGit, "add", "-A")
@@ -339,6 +379,7 @@ func setupEnv(t *testing.T) *env {
 	item("item-1", "admin-ssh", "ADMIN_SSH_KEY", e2eAdminKey)
 	item("item-2", "music-navidrome", "ND_PASSWORDENCRYPTIONKEY", e2eNDKey)
 	item("item-3", "headscale-headscale", "HEADSCALE_SERVER_URL", "https://hs.example.invalid", "HEADSCALE_DNS_BASE_DOMAIN", e2eDNSBase)
+	item("item-5", "ca-step-ca-keys", intKeyField, caKey)
 	item("item-4", "headscale-newt", "PANGOLIN_ENDPOINT", "https://pg.example.invalid", "NEWT_ID", e2eNewtID)
 
 	e.env = []string{
@@ -348,6 +389,7 @@ func setupEnv(t *testing.T) *env {
 		"XDG_CONFIG_HOME=" + filepath.Join(work, "config"),
 		"XDG_RUNTIME_DIR=" + rb,
 		"STUB_DIR=" + e.stub,
+		"STUB_REPO=" + e.repo,
 		"STUB_REAL_GIT=" + realGit,
 		"STUB_ENTRY_ALIAS=pve-entry",
 		"STUB_ENTRY_NODE=pve1",
@@ -363,6 +405,13 @@ func writeFile(t *testing.T, p, s string) {
 	t.Helper()
 	os.MkdirAll(filepath.Dir(p), 0o700)
 	if err := os.WriteFile(p, []byte(s), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func readJSONFile(t *testing.T, p string, v any) {
+	t.Helper()
+	if err := json.Unmarshal([]byte(readFile(t, p)), v); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -450,7 +499,7 @@ func TestE2E(t *testing.T) {
 		mustContain(t, out, "pve1 (online, entry)", "pve2 (online)", "pve3 (OFFLINE)")
 		// Column widths are cosmetic: compare the fields of each row.
 		row := func(h string) string { return strings.Join(strings.Fields(lineWith(out, "    "+h+" ")), " ") }
-		for h, want := range map[string]string{"headscale": "headscale 100 pve2 running", "immich": "immich - - not deployed", "music": "music - - not deployed"} {
+		for h, want := range map[string]string{"ca": "ca - - not deployed", "headscale": "headscale 100 pve2 running", "immich": "immich - - not deployed", "music": "music - - not deployed"} {
 			if got := row(h); got != want {
 				t.Errorf("status row %q, want %q", got, want)
 			}
@@ -493,7 +542,8 @@ func TestE2E(t *testing.T) {
 		args := readFile(t, filepath.Join(e.stub, "created", "101.json"))
 		mustContain(t, args, `"--ostype","unmanaged","--unprivileged","1","--features","nesting=1"`,
 			`"--net0","name=eth0,bridge=vmbr0,ip=dhcp"`, `"--cmode","shell","--dev0","/dev/net/tun"`,
-			`"--mp0","/mnt/nas/navidrome,mp=/srv/music,ro=1,shared=1"`, `"--rootfs","local-lvm:8"`)
+			`"--mp0","/mnt/nas/navidrome,mp=/srv/music,ro=1,shared=1"`, `"--rootfs","local-lvm:8"`,
+			`"--net1","name=eth1,bridge=certnet,ip=manual,mtu=1450"`)
 		rev := strings.TrimSpace(run(t, e.repo, "git", "rev-parse", "HEAD"))
 		if got := readFile(t, filepath.Join(e.stub, "ctfs", "101", "rebuilt-from")); got != "github:KleinDev0/NixOS/"+rev+"#music" {
 			t.Errorf("rebuilt from %q", got)
@@ -785,6 +835,18 @@ func TestE2E(t *testing.T) {
 
 	t.Run("the CA's key is left to the Certs tab", func(t *testing.T) {
 		e.t = t
+		key := filepath.Join(e.stub, "vault", "item-5.json")
+		saved := readFile(t, key)
+		os.Remove(key)
+		defer writeFile(t, key, saved)
+		s := e.start(nil, "secrets", "audit", "all")
+		s.expect("(hidden):")
+		s.sendHidden(e2eViewer)
+		s.expect("INTERMEDIATE_KEY_B64 is made on the Certs tab")
+		if c := s.wait(); c != 1 {
+			t.Fatalf("audit: exit %d\n%s", c, s.output())
+		}
+		e.afterRun(s)
 		for _, mode := range [][]string{{"fix", "ca"}, {"update", "ca", "step-ca-keys"}} {
 			s := e.start(nil, append([]string{"secrets"}, mode...)...)
 			s.expect("(hidden):")
@@ -857,13 +919,54 @@ func TestE2E(t *testing.T) {
 		e.afterRun(s)
 	})
 
+	t.Run("deploy ca from a checkout that isn't on GitHub: built here, copied in", func(t *testing.T) {
+		e.t = t
+		// A build that fails leaves nothing behind.
+		s := e.start([]string{"STUB_PUBLIC=0", "STUB_BUILD_FAIL=1"}, "deploy", "ca")
+		s.expect("Deploy ca on pve1? [y/N]")
+		s.send("y")
+		s.expect("(hidden):")
+		s.sendHidden(e2eViewer)
+		s.expect("building ca on this machine failed. Nothing was created")
+		if c := s.wait(); c != 1 {
+			t.Fatalf("exit %d\n%s", c, s.output())
+		}
+		e.afterRun(s)
+		if _, err := os.Stat(filepath.Join(e.stub, "cts", "103.json")); err == nil {
+			t.Fatal("a container was created although the build failed")
+		}
+
+		os.Remove(filepath.Join(e.stub, "ctfs", "103", "rebuilt-from")) // from an earlier container 103
+		s = e.start([]string{"STUB_PUBLIC=0"}, "deploy", "ca")
+		s.expect("Build ca's system")
+		s.expect("Create the container")
+		s.expect("[y/N]")
+		s.send("y")
+		s.expect("(hidden):")
+		s.sendHidden(e2eViewer)
+		s.expect("copying 3 of 3 packages into the container")
+		s.expect("ca stays off the tailnet, as set")
+		s.expect("ca: done, container 103 on pve1")
+		if c := s.wait(); c != 0 {
+			t.Fatalf("exit %d\n%s", c, s.output())
+		}
+		e.afterRun(s)
+		b := strings.Split(strings.TrimSpace(readFile(t, filepath.Join(e.stub, "builds.log"))), "\n")
+		if last := b[len(b)-1]; !strings.HasPrefix(last, `"path:`) {
+			t.Errorf("built from %s, not from the checkout", last)
+		}
+		if _, err := os.Stat(filepath.Join(e.stub, "ctfs", "103", "rebuilt-from")); err == nil {
+			t.Error("nixos-rebuild ran in a container without internet")
+		}
+	})
+
 	t.Run("dashboard: ports, and a setting saved, committed and pushed", func(t *testing.T) {
 		e.t = t
 		writeFile(t, filepath.Join(e.repo, "other.txt"), "staged by the user\n")
 		run(t, e.repo, "git", "add", "other.txt")
 		s := e.startUI([]string{"STUB_ALLOW_BATCH_MASTER=1"})
 		s.waitScreen("1 Hosts", "read over SSH", "update waiting")
-		s.keys("down", "down", "e")
+		s.keys("down", "down", "down", "e") // past ca, headscale and immich
 		s.waitScreen("Settings of music", "Listening now", "4533   Navidrome Media Server")
 		s.keys("ctrl+u", "tunes", "tab", "4533", "tab", " ", "enter")
 		s.waitScreen("Update music now?", "Saved, committed and pushed.")
@@ -1133,7 +1236,7 @@ func TestE2E(t *testing.T) {
 		s.keys("t")
 		s.waitScreen("Proton Pass viewer token", "pass-cli pat create")
 		s.keys(e2eViewer, "enter")
-		s.waitScreen("Logged in to Proton Pass with a viewer token", "Checked 7 fields")
+		s.waitScreen("Logged in to Proton Pass with a viewer token", "Checked 8 fields", "8 present")
 		if strings.Contains(s.output(), e2eViewer) {
 			t.Fatal("the token reached the terminal")
 		}
@@ -1179,7 +1282,7 @@ func TestE2E(t *testing.T) {
 			time.Sleep(10 * time.Millisecond)
 		}
 		s.master.Write([]byte(e2eExtra + "\n"))
-		s.waitScreen("Checked 7 fields", "logged in as editor")
+		s.waitScreen("Checked 8 fields", "8 present", "logged in as editor")
 		s.keys("end", "e")
 		s.waitScreen("Set ND_PASSWORDENCRYPTIONKEY")
 		s.keys("ctrl+g")
@@ -1248,10 +1351,11 @@ func TestE2E(t *testing.T) {
 	t.Run("dashboard: starts on the hosts of the stub cluster", func(t *testing.T) {
 		e.t = t
 		s := e.startUI([]string{"STUB_ALLOW_BATCH_MASTER=1"})
-		s.waitScreen("1 Hosts", "2 Secrets", "3 NAS", "4 Settings", "Nodes ✓ pve1 (entry)", "pve3 offline", "read over SSH")
+		s.waitScreen("1 Hosts", "2 Secrets", "3 NAS", "4 Settings", "Nodes ✓ pve1 (entry)", "pve3 offline", "read over SSH", "· off")
 		scr := s.screen()
 		row := func(h string) string { return strings.Join(strings.Fields(lineWith(scr, " "+h+" ")), " ") }
 		for h, want := range map[string]string{
+			"ca":        "ca ✓ running 103 pve1 · off · none",
 			"headscale": "headscale ✓ running 100 pve2",
 			"music":     "music ✓ running 101 pve1",
 			"immich":    "immich ✓ running 102 pve1",
@@ -1267,12 +1371,19 @@ func TestE2E(t *testing.T) {
 		e.afterRun(s)
 	})
 
-	// No secret may ever appear in a logged argv, or in any terminal output.
 	e.t = t
+	e.checkLeaks()
+}
+
+// checkLeaks: no secret (extra ones included) may appear in a logged argv, in
+// a program's environment or in any terminal output.
+func (e *env) checkLeaks(extra ...string) {
+	t := e.t
+	t.Helper()
 	argv := readFile(t, filepath.Join(e.stub, "argv.log"))
 	transcript := strings.Join(e.outputs, "\n")
 	vault, _ := filepath.Glob(filepath.Join(e.stub, "vault", "*.json"))
-	leak := append([]string{}, secretsForLeakCheck...)
+	leak := append(append([]string{}, secretsForLeakCheck...), extra...)
 	for _, p := range vault { // includes the generated navidrome key
 		var it struct{ Fields []struct{ Value string } }
 		json.Unmarshal([]byte(readFile(t, p)), &it)

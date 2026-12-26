@@ -68,7 +68,10 @@ func (r *Repo) readCA() (root, inter *x509.Certificate, err error) {
 // published: the certificates on GitHub's main branch are the ones here. It
 // compares with what git last fetched, after trying to fetch.
 func (r *Repo) published(ctx context.Context) state.Tri {
-	_, _ = r.git(ctx, "fetch", "--quiet", "origin", mainBranch)
+	// Not longer than this: the rest of the tab waits for it.
+	fctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	_, _ = r.git(fctx, "fetch", "--quiet", "origin", mainBranch)
+	cancel()
 	for _, f := range []string{rootPEMFile, rootDERFile, intermediateFile} {
 		want, err := r.git(ctx, "hash-object", "--", f)
 		if err != nil {
@@ -166,13 +169,16 @@ func (b *backend) TLS(ctx context.Context) (state.TLSSnapshot, error) {
 			rerr = cl.refreshCtx(ctx)
 		}
 		if rerr == nil {
-			caDone, caNote = b.caState(ctx, cl)
+			caDone, caNote, rerr = b.caState(ctx, cl)
 			for _, h := range s.serviceHosts() {
 				name, err := b.repo.serviceName(s, h)
 				if err != nil {
 					return snap, err
 				}
-				d, n, exp, suffix := b.serviceState(ctx, cl, h, name)
+				d, n, exp, suffix, err := b.serviceState(ctx, cl, h, name)
+				if err != nil && rerr == nil {
+					rerr = err
+				}
 				svcs[h] = svc{d, n, exp}
 				if suffix != "" && namesDone != state.No {
 					if suffix == s.Domain {
@@ -201,15 +207,108 @@ func (b *backend) TLS(ctx context.Context) (state.TLSSnapshot, error) {
 	return snap, rerr
 }
 
-func (b *backend) caState(ctx context.Context, cl *Cluster) (state.Tri, string) {
+// unreachable: err means that a command did not get to run in a container (no
+// login to its node, or no connection), so it says nothing about the container.
+func unreachable(err error) bool {
+	var ee interface{ ExitCode() int }
+	return err != nil && (!errors.As(err, &ee) || ee.ExitCode() == 255 || ee.ExitCode() < 0)
+}
+
+// reachError: err, saying which node it was about.
+func reachError(ct CT, err error) error {
+	var ln *state.LoginNeeded
+	if errors.Is(err, state.ErrCancelled) || errors.As(err, &ln) {
+		return err
+	}
+	return fmt.Errorf("no command could be run in container %s on %s: %w", ct.VMID, ct.Node, err)
+}
+
+const notReached = "Not checked: its node could not be reached."
+
+// printCACert: the certificate the CA in the container signs with.
+const printCACert = `cat "$(sed -n 's/^ *"crt": "\(.*\)",$/\1/p' /etc/smallstep/ca.json)"`
+
+const hostsMark = "--hosts"
+
+// unknownToCA: the first service name that the CA's /etc/hosts doesn't lead to
+// the right address, or "". The CA checks a name by connecting to it.
+func (r *Repo) unknownToCA(hosts []byte) string {
+	s, err := r.tlsSettings()
+	if err != nil {
+		return ""
+	}
+	known := map[string]bool{}
+	for _, l := range strings.Split(string(hosts), "\n") {
+		if f := strings.Fields(l); len(f) > 1 {
+			for _, n := range f[1:] {
+				known[f[0]+" "+n] = true
+			}
+		}
+	}
+	for _, h := range s.serviceHosts() {
+		if name, err := r.serviceName(s, h); err == nil && !known[s.Addresses[h]+" "+name] {
+			return name
+		}
+	}
+	return ""
+}
+
+// caHasRepoCert: the CA container was built with the repo's intermediate.
+func (r *Repo) caHasRepoCert(ctx context.Context, cl *Cluster, ct CT) (bool, error) {
+	want, err := r.readCert(intermediateFile)
+	if err != nil {
+		return false, err
+	}
+	var out bytes.Buffer
+	err = cl.run(ct.Node, ctCommand(ct.VMID, printCACert), cmdOpts{ctx: ctx, stdout: &out, stderr: io.Discard})
+	if unreachable(err) {
+		return false, reachError(ct, err)
+	}
+	have, _ := parseCertPEM(out.Bytes())
+	return have != nil && have.Equal(want), nil
+}
+
+// checkCAKey: the rendered key belongs to the repo's intermediate. With any
+// other one the CA doesn't start. Errors never quote the value.
+func (r *Repo) checkCAKey(envFile string) error {
+	inter, err := r.readCert(intermediateFile)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	data, err := os.ReadFile(envFile)
+	defer wipe(data)
+	if err != nil {
+		return err
+	}
+	for _, l := range strings.Split(string(data), "\n") {
+		v, ok := strings.CutPrefix(l, intKeyField+"=")
+		if !ok {
+			continue
+		}
+		k, err := decodeKey(v)
+		if err != nil {
+			return fmt.Errorf("%s: %w. Renew the intermediate certificate on the Certs tab (i)", intKeyField, err)
+		}
+		if !k.PublicKey.Equal(inter.PublicKey) {
+			return fmt.Errorf("the key in Proton Pass does not belong to %s, so the CA would not start. If the certificates were renewed on another machine, pull them first. Otherwise renew the intermediate on the Certs tab (i)", intermediateFile)
+		}
+		return nil
+	}
+	return fmt.Errorf("%s is missing from the CA's secrets", intKeyField)
+}
+
+func (b *backend) caState(ctx context.Context, cl *Cluster) (state.Tri, string, error) {
 	ct, ok, err := cl.index().Find(caHost)
 	switch {
 	case err != nil:
-		return state.No, sentence(err.Error())
+		return state.No, sentence(err.Error()), nil
 	case !ok:
-		return state.No, "Not deployed yet."
+		return state.No, "Not deployed yet.", nil
 	case ct.Status != "running":
-		return state.No, "Its container " + ct.VMID + " is not running."
+		return state.No, "Its container " + ct.VMID + " is not running.", nil
 	}
 	want := ""
 	if b.repo.tlsReady() {
@@ -219,29 +318,36 @@ func (b *backend) caState(ctx context.Context, cl *Cluster) (state.Tri, string) 
 	}
 	// It runs, and with the intermediate that is in the repo now.
 	var out bytes.Buffer
-	err = cl.run(ct.Node, ctCommand(ct.VMID, `systemctl is-active --quiet step-ca && cat "$(sed -n 's/^ *"crt": "\(.*\)",$/\1/p' /etc/smallstep/ca.json)"`), cmdOpts{ctx: ctx, stdout: &out, stderr: io.Discard})
-	if err != nil {
-		return state.No, "Container " + ct.VMID + " runs, but the CA in it does not. Doing this step again updates it."
+	err = cl.run(ct.Node, ctCommand(ct.VMID, "systemctl is-active --quiet step-ca && "+printCACert+" && echo "+hostsMark+" && cat /etc/hosts"), cmdOpts{ctx: ctx, stdout: &out, stderr: io.Discard})
+	if unreachable(err) {
+		return state.Unknown, notReached, reachError(ct, err)
 	}
-	have, _ := parseCertPEM(out.Bytes())
+	if err != nil {
+		return state.No, "Container " + ct.VMID + " runs, but the CA in it does not. Doing this step again updates it.", nil
+	}
+	certText, hosts, _ := bytes.Cut(out.Bytes(), []byte(hostsMark+"\n"))
+	have, _ := parseCertPEM(certText)
 	inter, _ := b.repo.readCert(intermediateFile)
 	if want == "" || have == nil || inter == nil || !have.Equal(inter) {
-		return state.No, "It still uses an older certificate. Doing this step again updates it."
+		return state.No, "It still uses an older certificate. Doing this step again updates it.", nil
 	}
-	return state.Yes, "Running in container " + ct.VMID + " on " + ct.Node + "."
+	if name := b.repo.unknownToCA(hosts); name != "" {
+		return state.No, "It doesn't know " + name + " yet, so it can't give it a certificate. Doing this step again updates it.", nil
+	}
+	return state.Yes, "Running in container " + ct.VMID + " on " + ct.Node + ".", nil
 }
 
 // serviceState: whether the host has a certificate from this CA. suffix is
 // the tailnet's domain as the host sees it, "" when unknown.
-func (b *backend) serviceState(ctx context.Context, cl *Cluster, host, name string) (done state.Tri, note string, exp time.Time, suffix string) {
+func (b *backend) serviceState(ctx context.Context, cl *Cluster, host, name string) (done state.Tri, note string, exp time.Time, suffix string, err error) {
 	ct, ok, err := cl.index().Find(host)
 	switch {
 	case err != nil:
-		return state.No, sentence(err.Error()), exp, ""
+		return state.No, sentence(err.Error()), exp, "", nil
 	case !ok:
-		return state.No, "Not deployed yet. Deploying it on the Hosts tab turns HTTPS on too.", exp, ""
+		return state.No, "Not deployed yet. Deploying it on the Hosts tab turns HTTPS on too.", exp, "", nil
 	case ct.Status != "running":
-		return state.Unknown, "Its container is not running.", exp, ""
+		return state.Unknown, "Its container is not running.", exp, "", nil
 	}
 	var ts bytes.Buffer
 	if cl.run(ct.Node, ctCommand(ct.VMID, "tailscale status --json --peers=false"), cmdOpts{ctx: ctx, stdout: &ts, stderr: io.Discard}) == nil {
@@ -250,21 +356,24 @@ func (b *backend) serviceState(ctx context.Context, cl *Cluster, host, name stri
 	}
 	var out bytes.Buffer
 	err = cl.run(ct.Node, ctCommand(ct.VMID, "systemctl is-active --quiet caddy || exit 3; cat /var/lib/caddy/.local/share/caddy/certificates/*/"+name+"/"+name+".crt"), cmdOpts{ctx: ctx, stdout: &out, stderr: io.Discard})
+	if unreachable(err) {
+		return state.Unknown, notReached, exp, suffix, reachError(ct, err)
+	}
 	var ee interface{ ExitCode() int }
 	if errors.As(err, &ee) && ee.ExitCode() == 3 {
-		return state.No, "Not on yet. HTTP works as before.", exp, suffix
+		return state.No, "Not on yet. HTTP works as before.", exp, suffix, nil
 	}
 	leaf := firstCert(out.Bytes())
 	inter, _ := b.repo.readCert(intermediateFile)
 	switch {
 	case leaf == nil:
-		return state.No, "HTTPS is on, but it has no certificate yet. It keeps asking the CA for one.", exp, suffix
+		return state.No, "HTTPS is on, but it has no certificate yet. It keeps asking the CA for one.", exp, suffix, nil
 	case inter == nil || leaf.CheckSignatureFrom(inter) != nil:
-		return state.No, "Its certificate is from an older CA. It gets a new one when it is updated.", leaf.NotAfter, suffix
+		return state.No, "Its certificate is from an older CA. It gets a new one when it is updated.", leaf.NotAfter, suffix, nil
 	case time.Now().After(leaf.NotAfter):
-		return state.No, "Its certificate has expired. Check that the CA is running.", leaf.NotAfter, suffix
+		return state.No, "Its certificate has expired. Check that the CA is running.", leaf.NotAfter, suffix, nil
 	}
-	return state.Yes, "Its certificate is good until " + leaf.NotAfter.Format("2 January 2006") + " and renews itself.", leaf.NotAfter, suffix
+	return state.Yes, "Its certificate is good until " + leaf.NotAfter.Format("2 January 2006") + " and renews itself.", leaf.NotAfter, suffix, nil
 }
 
 // firstCert: the first certificate of a PEM chain, or nil.
@@ -314,16 +423,8 @@ func (b *backend) PlanTLS(ctx context.Context, step state.TLSStepID) (state.Plan
 		return state.Plan{}, err
 	}
 	if deployed {
-		p, err := b.PlanUpdate(ctx, host)
-		if err != nil || host != caHost || p.Run == nil {
-			return p, err
-		}
-		// A new intermediate comes with a new key.
-		rot, err := b.PlanRotate(ctx, host)
-		if err != nil {
-			return p, err
-		}
-		return joinPlans(p.Title, p.Summary, p, rot), nil
+		// The CA gets its key as well: a new intermediate comes with a new one.
+		return b.planUpdate(ctx, host, host == caHost)
 	}
 	return b.PlanDeploy(ctx, []string{host}, cl.entry())
 }
@@ -543,6 +644,34 @@ func (b *backend) planPublish(ctx context.Context) (state.Plan, error) {
 	return p, nil
 }
 
+// checkSendable: every value the templates need is there, except the one that
+// is about to be set. Otherwise the change would be saved and never sent.
+func (b *backend) checkSendable(ctx context.Context, ts []*Template, except string) error {
+	return withOp(ctx, nil, nil, func() error {
+		b.passMu.Lock()
+		defer b.passMu.Unlock()
+		p, err := b.session(state.Viewer)
+		if err != nil {
+			return err
+		}
+		as, err := auditAll(p, ts, func() error { return nil })
+		if err != nil {
+			return b.sessionEnded(p, err)
+		}
+		for _, a := range as {
+			if a.state == stDuplicate {
+				return fmt.Errorf("several items in Proton Pass are called %s, so nothing was changed. Delete the extras first", a.t.Ref())
+			}
+			for _, n := range a.need {
+				if n != except {
+					return fmt.Errorf("%s has no value for %s, so the secrets can't be sent and nothing was changed. Fill it in on the Secrets tab first", a.t.Ref(), n)
+				}
+			}
+		}
+		return nil
+	})
+}
+
 // planNames sets Headscale's domain to the certificates' one.
 func (b *backend) planNames(ctx context.Context, s *tlsSettings) (state.Plan, error) {
 	rot, err := b.PlanRotate(ctx, headscaleHost)
@@ -564,12 +693,31 @@ func (b *backend) planNames(ctx context.Context, s *tlsSettings) (state.Plan, er
 	if t == nil {
 		return rot, fmt.Errorf("no template of %s has %s", headscaleHost, domainVar)
 	}
+	// Storing an item keeps only the fields its template has.
+	lost := ""
+	unsure := "If the item in Proton Pass has fields this checkout doesn't know, this stops before anything is changed: saving would delete them."
+	if b.Session() != state.NoRole {
+		if err := b.checkExtraFields(t); errors.Is(err, errExtraFields) {
+			lost, unsure = sentence(err.Error()), ""
+		} else if err == nil {
+			unsure = ""
+		}
+	}
 	set := state.Plan{NeedsRole: state.Editor,
 		Steps:    []state.PlanStep{{Target: "Proton Pass", Action: "Set " + domainVar + " to " + s.Domain, Detail: "In " + t.Ref() + ". The old value is replaced.", Destructive: true}},
 		Warnings: []string{"Full tailnet names on this Headscale change to <name>." + s.Domain + ". Bookmarks and apps that use the old full names stop working; short names like http://music-01 keep working."},
 		Run: func(ctx context.Context, _ state.Progress) error {
-			_, err := b.SaveSecret(ctx, state.SecretWrite{Vault: t.Vault, Item: t.Item, Fields: map[string]state.FieldInput{domainVar: {Value: s.Domain}}})
+			if err := b.checkSendable(ctx, ts, domainVar); err != nil {
+				return err
+			}
+			_, err := b.saveSecret(ctx, true, state.SecretWrite{Vault: t.Vault, Item: t.Item, Fields: map[string]state.FieldInput{domainVar: {Value: s.Domain}}})
 			return err
 		}}
+	if lost != "" {
+		set.Blockers = append(set.Blockers, lost)
+	}
+	if unsure != "" {
+		set.Warnings = append(set.Warnings, unsure)
+	}
 	return joinPlans("Use ."+s.Domain+" on the tailnet", "Changes the domain of this Headscale and restarts it. Machines stay joined.", set, rot), nil
 }

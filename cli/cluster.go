@@ -166,7 +166,8 @@ type Cluster struct {
 
 	mu        sync.Mutex // guards the fields below
 	entryNode string
-	masters   map[string]bool // destinations with a running control master
+	// masters: destinations with a control master, and when it last answered.
+	masters map[string]time.Time
 	// refused: logins that would have had to ask something, and when. They are
 	// not tried again for a while: a few refused logins in a row and the
 	// server blocks this machine (OpenSSH's PerSourcePenalties).
@@ -182,8 +183,17 @@ type refusal struct {
 // refusedFor: how long a refused login counts for later reads.
 const refusedFor = time.Minute
 
+// A control master ends by itself after persistFor without use, and when the
+// connection breaks (a laptop that slept). One that answered within
+// masterTrust is not asked again.
+const (
+	persistFor  = "10m"
+	masterTrust = 20 * time.Second
+	aliveEvery  = 4 * time.Minute
+)
+
 func newCluster(cfg *Config, interactive bool) *Cluster {
-	return &Cluster{cfg: cfg, interactive: interactive, masters: map[string]bool{}, refused: map[string]refusal{}}
+	return &Cluster{cfg: cfg, interactive: interactive, masters: map[string]time.Time{}, refused: map[string]refusal{}}
 }
 
 // connect makes sure the entry node's master is up and its name is known.
@@ -228,7 +238,64 @@ func (c *Cluster) masterKey(node string) string { return strings.Join(c.dest(nod
 func (c *Cluster) hasMaster(key string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.masters[key]
+	return !c.masters[key].IsZero()
+}
+
+// masterAnswers: the node's control master still runs. Without this check a
+// master that ended would leave every later command trying to log in by itself,
+// which a password login refuses each time.
+func (c *Cluster) masterAnswers(ctx context.Context, node, key string) bool {
+	c.mu.Lock()
+	at := c.masters[key]
+	c.mu.Unlock()
+	if at.IsZero() {
+		return false
+	}
+	if time.Since(at) < masterTrust {
+		return true
+	}
+	cp, err := c.controlPath()
+	if err != nil {
+		return false
+	}
+	args := append(append(baseSSHOpts(cp), "-O", "check"), c.connArgs(node, cp)...)
+	err = runCmd("ssh", args, cmdOpts{ctx: ctx, stderr: io.Discard})
+	if errors.Is(err, state.ErrCancelled) {
+		return true // the caller finds out by itself
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err != nil {
+		delete(c.masters, key)
+		return false
+	}
+	c.masters[key] = time.Now()
+	return true
+}
+
+// keepAlive uses the node's connection now and then until stop is called, so
+// that it survives long work on this machine (a build). It never logs in.
+func (c *Cluster) keepAlive(node string) (stop func()) {
+	parent := opCtx()
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parent)
+	go func() {
+		t := time.NewTicker(aliveEvery)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+			}
+			if c.masterAnswers(ctx, node, c.masterKey(node)) {
+				_ = c.run(node, "true", cmdOpts{ctx: ctx, stdout: io.Discard, stderr: io.Discard})
+			}
+		}
+	}()
+	return cancel
 }
 
 // connArgs: what nixlxc itself passes to ssh to reach a node. Other nodes
@@ -284,7 +351,7 @@ func (c *Cluster) masterArgs(node, cp string, batch bool) []string {
 	if batch {
 		opts = baseSSHOpts(cp)
 	}
-	args := append(opts, "-o", "ControlMaster=yes", "-o", "ControlPersist=10m", "-f", "-N")
+	args := append(opts, "-o", "ControlMaster=yes", "-o", "ControlPersist="+persistFor, "-f", "-N")
 	return append(args, c.connArgs(node, cp)...)
 }
 
@@ -312,7 +379,7 @@ func (c *Cluster) openMaster(ctx context.Context, node string, fe state.Frontend
 	key := c.masterKey(node)
 	c.masterMu.Lock()
 	defer c.masterMu.Unlock()
-	if c.hasMaster(key) {
+	if c.masterAnswers(ctx, node, key) {
 		return nil
 	}
 	asks := fe != nil || c.interactive
@@ -370,7 +437,7 @@ func (c *Cluster) openMaster(ctx context.Context, node string, fe state.Frontend
 		return c.sshError(node, string(msg))
 	}
 	c.mu.Lock()
-	c.masters[key] = true
+	c.masters[key] = time.Now()
 	delete(c.refused, key)
 	c.mu.Unlock()
 	destCopy := c.connArgs(node, cp)

@@ -124,7 +124,7 @@ func (b *backend) hostSpec(h string) (state.HostSpec, error) {
 	}
 	spec := state.HostSpec{Name: h, Cores: c["CORES"], Memory: c["MEMORY"], Disk: c["DISK"],
 		Storage: c["STORAGE"], Template: c["TEMPLATE"], NAS: nasUses(h, c),
-		Tailnet: c["TAILNET"] == "yes", TailnetOnly: b.repo.tailnetOnly(h),
+		Tailnet: c["TAILNET"] == "yes", TailnetOnly: b.repo.tailnetOnly(h), Offline: offline(c),
 		TailnetName: tailnetName(h, c), WebPort: c["WEB_PORT"]}
 	ts, err := b.repo.HostTemplates(h)
 	if err != nil {

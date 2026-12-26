@@ -209,6 +209,7 @@ const baseImageFile = "nixos-lxc-template.tar.xz"
 // node, as the template volume volid.
 func uploadBaseImage(r *Repo, cl *Cluster, node, volid string) error {
 	stepf("Building the base image on this machine")
+	defer cl.keepAlive(node)()
 	var out bytes.Buffer
 	if err := runCmd("nix", []string{"--extra-experimental-features", "nix-command flakes", "build", "--no-link", "--print-out-paths", ".#lxc-template"}, cmdOpts{dir: r.Root, stdout: &out}); err != nil {
 		if errors.Is(err, errCancelled) {
@@ -463,6 +464,7 @@ func (b *backend) PlanDeploy(ctx context.Context, hosts []string, node string) (
 	}
 	confs := map[string]ContainerConf{}
 	needToken := false
+	var buildSteps []state.PlanStep
 	var uploads []string // base images missing on the node
 	var imageSteps []state.PlanStep
 	for _, h := range ordered {
@@ -471,6 +473,12 @@ func (b *backend) PlanDeploy(ctx context.Context, hosts []string, node string) (
 			return p, err
 		}
 		confs[h] = c
+		if offline(c) {
+			if err := requireCmds("nix", "nix-store", "tar"); err != nil {
+				return p, err
+			}
+			buildSteps = append(buildSteps, offlineBuildStep(h))
+		}
 		bl, upload, err := preflight(ctx, b.repo, cl, cfg, node, h, c)
 		if err != nil {
 			return p, err
@@ -497,7 +505,7 @@ func (b *backend) PlanDeploy(ctx context.Context, hosts []string, node string) (
 		p.Steps = append(p.Steps, state.PlanStep{Target: "Proton Pass", Action: "Read the secrets of " + strings.Join(ordered, ", "),
 			Detail: "Before anything is created, so a missing secret stops the deploy early."})
 	}
-	p.Steps = append(p.Steps, imageSteps...)
+	p.Steps = append(append(p.Steps, buildSteps...), imageSteps...)
 	if joins := tailnetHosts(ordered, confs); len(joins) > 0 {
 		when := "Before anything is created"
 		if contains(ordered, headscaleHost) {
@@ -569,7 +577,7 @@ func deploySteps(r *Repo, h, node string, c ContainerConf, src rebuildSource) []
 		steps = append(steps, state.PlanStep{Target: h, Action: "Push secrets", Detail: "Copies " + strings.Join(files, ", ") + " to " + secretsDirInCT + ", readable by root only."})
 	}
 	if offline(c) {
-		steps = append(steps, offlineSteps(h)...)
+		steps = append(steps, offlineSwitchStep(h))
 	} else {
 		steps = append(steps, rebuildSteps(h, src)...)
 	}
@@ -637,13 +645,17 @@ func (b *backend) runDeploy(ctx context.Context, cl *Cluster, src rebuildSource,
 		}
 		return joinTailnet(cl, vmid, tailnetName(h, confs[h]), false, passes[h])
 	}
+	systems, err := buildOffline(b.repo, cl, src, node, ordered, confs)
+	if err != nil {
+		return fmt.Errorf("%w. Nothing was created", err)
+	}
 	for _, volid := range uploads {
 		if err := uploadBaseImage(b.repo, cl, node, volid); err != nil {
 			return err
 		}
 	}
 	for i, h := range ordered {
-		if err := deployOne(b.repo, cl, rs, src, node, h, confs[h], join); err != nil {
+		if err := deployOne(b.repo, cl, rs, src, node, h, confs[h], systems[h], join); err != nil {
 			return err
 		}
 		if i == 0 {
@@ -694,11 +706,16 @@ func (b *backend) renderHosts(rs *renderSet, hosts []string) error {
 		if err := requireAdminRendered(rs, h); err != nil {
 			return err
 		}
+		if h == caHost {
+			if err := b.repo.checkCAKey(rs.file(h, caKeysSvc)); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
 
-func deployOne(r *Repo, cl *Cluster, rs *renderSet, src rebuildSource, node, host string, c ContainerConf, join func(host, vmid string) error) error {
+func deployOne(r *Repo, cl *Cluster, rs *renderSet, src rebuildSource, node, host string, c ContainerConf, system string, join func(host, vmid string) error) error {
 	stepf("Deploying %s", host)
 	// Check again right before creating: the plan may be minutes old.
 	if err := cl.refresh(); err != nil {
@@ -755,7 +772,7 @@ func deployOne(r *Repo, cl *Cluster, rs *renderSet, src rebuildSource, node, hos
 	}
 
 	enter := cl.sshHint(node, true) + " pct enter " + vmid
-	if err := switchCT(r, cl, src, host, vmid, c); err != nil {
+	if err := switchCT(r, cl, src, host, vmid, c, system); err != nil {
 		if errors.Is(err, errCancelled) {
 			return err
 		}

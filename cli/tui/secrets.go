@@ -528,7 +528,7 @@ func (t *secretsTab) enter(m *model, n int) tea.Cmd {
 		m.setFlash(lvBusy, name+" is still being saved.")
 		return nil
 	}
-	target := entryTarget{vault: it.Vault, item: it.Item, template: it.Template, field: it.Fields[r.field]}
+	target := entryTarget{vault: it.Vault, item: it.Item, template: it.Template, field: it.Fields[r.field], stale: it.Stale}
 	return m.withRole(state.Editor, "to save values", func(m *model) tea.Cmd {
 		m.pushModal(newSecretEntry(target))
 		return nil

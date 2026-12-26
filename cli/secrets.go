@@ -497,6 +497,13 @@ func (a *App) cmdSecrets(args []string) error {
 	switch mode {
 	case "audit":
 		if problems {
+			for _, au := range audits {
+				for _, f := range au.t.Fields {
+					if f.FromCertsTab() && contains(au.need, f.Name) {
+						logf("%s: %s is made on the Certs tab (run nixlxc and press 5), not typed in", au.t.Ref(), f.Name)
+					}
+				}
+			}
 			logf("some items need attention (see above). Nothing was changed. To fill in what's missing, run: nixlxc secrets fix %s  (or use update to re-enter values)", target)
 			return exitCode(1)
 		}

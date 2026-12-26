@@ -201,6 +201,9 @@ func (b *backend) SaveHost(ctx context.Context, host string, s state.HostSetting
 	if s.TailnetName == host {
 		s.TailnetName = ""
 	}
+	if offline(old) && (s.Tailnet || s.TailnetName != "" || s.WebPort != "") {
+		return res, nil, fmt.Errorf("%s has no internet, so it can't be on the tailnet. Nothing was changed", host)
+	}
 	if errs := checkHostSettings(s); len(errs) > 0 {
 		return res, errs, nil
 	}

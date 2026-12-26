@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -11,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/KleinDev0/NixOS/cli/state"
 )
 
 func TestTLSSettings(t *testing.T) {
@@ -177,5 +180,25 @@ func TestOfflineHost(t *testing.T) {
 		if _, err := parseStorePaths([]byte(bad)); err == nil {
 			t.Errorf("accepted %q", bad)
 		}
+	}
+}
+
+// The CA can't be put on the tailnet by a key press on the Hosts tab.
+func TestOfflineHostSettings(t *testing.T) {
+	root := t.TempDir()
+	p := filepath.Join(root, "hosts", "ca")
+	os.MkdirAll(p, 0o755)
+	const conf = "OFFLINE=yes\nTAILNET=no\n"
+	os.WriteFile(filepath.Join(p, "default.nix"), nil, 0o644)
+	os.WriteFile(filepath.Join(p, "container.conf"), []byte(conf), 0o644)
+	b := &backend{repo: &Repo{Root: root}}
+	if _, _, err := b.SaveHost(context.Background(), caHost, state.HostSettings{Tailnet: true}, false); err == nil || !strings.Contains(err.Error(), "can't be on the tailnet") {
+		t.Errorf("%v", err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(p, "container.conf")); string(got) != conf {
+		t.Errorf("changed: %s", got)
+	}
+	if spec, err := b.hostSpec(caHost); err != nil || !spec.Offline {
+		t.Errorf("%+v %v", spec, err)
 	}
 }

@@ -68,6 +68,9 @@ type HostSpec struct {
 	// its service can only be reached there.
 	Tailnet     bool
 	TailnetOnly bool
+	// Offline: it is on the certificate network only (OFFLINE), so it can't
+	// be on the tailnet.
+	Offline bool
 	// TailnetName: its machine name there. WebPort: where port 80 on the
 	// tailnet leads, "" for nowhere.
 	TailnetName string

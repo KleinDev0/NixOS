@@ -139,6 +139,8 @@ func (m *model) serviceLines(h state.HostSpec, w int) []string {
 		switch {
 		case p.Reach == state.ReachInside:
 			lv, reach = lvUnknown, "inside only"
+		case h.Offline:
+			reach = "certificate network"
 		case p.Reach == state.ReachEverywhere && h.Tailnet:
 			reach = "tailnet and LAN"
 		case p.Reach == state.ReachEverywhere:

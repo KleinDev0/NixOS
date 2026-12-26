@@ -613,6 +613,7 @@ type entryTarget struct {
 	vault, item string
 	template    string // the template that reads it, for when it says nothing about the value
 	field       state.FieldAudit
+	stale       []string // fields on the item that saving deletes
 }
 
 func (t entryTarget) key() [3]string { return [3]string{t.vault, t.item, t.field.Name} }
@@ -798,6 +799,9 @@ func (s *secretEntryModal) view(m *model, w int) (string, []string, []hint) {
 		l = append(l, wrapIndent(th.glyph(lvWarn, 0)+" ", "This field already has a value. Saving a new one replaces it for good.", w)...)
 	} else {
 		l = append(l, th.mark(lvBad, "This field has no value yet.", 0))
+	}
+	if len(t.stale) > 0 {
+		l = append(l, wrapIndent(th.glyph(lvWarn, 0)+" ", "Saving deletes "+strings.Join(t.stale, ", ")+" from this item: no template here uses it. Another branch may.", w)...)
 	}
 	l = append(l, "")
 	lw := 15

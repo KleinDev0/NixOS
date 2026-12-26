@@ -209,6 +209,43 @@ func checkSecretWrite(t *Template, w state.SecretWrite) error {
 // their value, read right before writing; ones that have none yet stay
 // missing. It returns the item's new state.
 func (b *backend) SaveSecret(ctx context.Context, w state.SecretWrite) (state.ItemAudit, error) {
+	return b.saveSecret(ctx, false, w)
+}
+
+// errExtraFields: storing the item would delete fields.
+var errExtraFields = errors.New("saving would delete fields")
+
+// extraFieldsError names what storing the item would delete, or is nil. An
+// item whose fields can't be listed counts as one that has some.
+func extraFieldsError(t *Template, stale []string, unknown bool) error {
+	switch {
+	case unknown:
+		return fmt.Errorf("%w: it could not be read which ones %s has, so nothing was changed. Change the value in the Proton Pass app instead", errExtraFields, t.Ref())
+	case len(stale) > 0:
+		return fmt.Errorf("%w: %s also has %s, which the templates in this checkout don't know. Another branch may need them. Use a checkout that knows them, or change the value in the Proton Pass app", errExtraFields, t.Ref(), strings.Join(stale, ", "))
+	}
+	return nil
+}
+
+// checkExtraFields is extraFieldsError for the item as it is now. It needs a
+// session and only reads.
+func (b *backend) checkExtraFields(t *Template) error {
+	b.passMu.Lock()
+	defer b.passMu.Unlock()
+	p, err := b.session(state.Viewer)
+	if err != nil {
+		return err
+	}
+	a, err := auditItem(p, t)
+	if err != nil {
+		return b.sessionEnded(p, err)
+	}
+	return extraFieldsError(t, a.stale, a.metaUnknown)
+}
+
+// saveSecret is SaveSecret. keepExtra: refuse when the item has fields that
+// the template doesn't, which storing it would delete.
+func (b *backend) saveSecret(ctx context.Context, keepExtra bool, w state.SecretWrite) (state.ItemAudit, error) {
 	var res state.ItemAudit
 	t, err := findTemplate(b.repo, w.Vault, w.Item)
 	if err != nil {
@@ -234,6 +271,11 @@ func (b *backend) SaveSecret(ctx context.Context, w state.SecretWrite) (state.It
 		}
 		if cur.state == stDuplicate {
 			return fmt.Errorf("%d items share the title %s, so nothing was changed. Delete the extras in Proton Pass first (IDs: %s)", len(cur.ids), t.Item, strings.Join(cur.ids, ", "))
+		}
+		if keepExtra {
+			if err := extraFieldsError(t, cur.stale, cur.metaUnknown); err != nil {
+				return err
+			}
 		}
 		vals := map[string]string{}
 		for _, f := range t.Fields {

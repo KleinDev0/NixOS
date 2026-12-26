@@ -268,10 +268,19 @@ func (m *model) loadAudit() tea.Cmd {
 	}
 }
 
+func (m *model) isOffline(host string) bool {
+	for _, h := range m.inv.Hosts {
+		if h.Name == host {
+			return h.Offline
+		}
+	}
+	return false
+}
+
 func (m *model) loadTailnets() tea.Cmd {
 	var cmds []tea.Cmd
 	for _, h := range m.cluster.Hosts {
-		if !h.Deployed || h.Conflict != "" || h.Status != "running" {
+		if !h.Deployed || h.Conflict != "" || h.Status != "running" || m.isOffline(h.Name) {
 			delete(m.tailnet, h.Name)
 			continue
 		}

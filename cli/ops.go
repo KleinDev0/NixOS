@@ -48,6 +48,14 @@ func (b *backend) PlanRotate(ctx context.Context, host string) (state.Plan, erro
 		p.Blockers = append(p.Blockers, blocker)
 		return p, nil
 	}
+	if host == caHost && b.repo.tlsReady() {
+		if same, err := b.repo.caHasRepoCert(ctx, cl, ct); err != nil {
+			return p, err
+		} else if !same {
+			p.Blockers = append(p.Blockers, "The certificate in this repo is not the one the container uses, and the key in Proton Pass belongs to only one of them. Update ca instead (u): that sends both.")
+			return p, nil
+		}
+	}
 	p.NeedsRole = state.Viewer
 	p.Steps = append(p.Steps, state.PlanStep{Target: "Proton Pass", Action: "Read the secrets of " + host})
 	for _, t := range ts {
@@ -76,24 +84,33 @@ func (b *backend) PlanRotate(ctx context.Context, host string) (state.Plan, erro
 		if err := pushSecrets(cl, rs, host, vmid); err != nil {
 			return err
 		}
-		for _, svc := range rs.svcs[host] {
-			for _, unit := range unitsForService(svc) {
-				logf("restarting %s", unit)
-				if err := cl.ctExec(vmid, shjoin("systemctl", "restart", unit), cmdOpts{}); err != nil {
-					if errors.Is(err, errCancelled) {
-						return err
-					}
-					return fmt.Errorf("restart of %s failed (journalctl -u %s in the container)", unit, unit)
-				}
-			}
-		}
-		if err := installAdminSSH(cl, vmid); err != nil {
-			return fmt.Errorf("the admin SSH key is not installed on %s (journalctl -u %s in the container). SSH logins will be refused until it is", host, adminSSHSvc)
+		if err := useNewSecrets(cl, rs, host, vmid); err != nil {
+			return err
 		}
 		logf("done: rotated %s on %s (container %s)", strings.Join(rs.svcs[host], " "), host, vmid)
 		return nil
 	})
 	return p, nil
+}
+
+// useNewSecrets restarts what reads the host's secrets, after they were
+// pushed, and checks that the admin key got installed.
+func useNewSecrets(cl *Cluster, rs *renderSet, host, vmid string) error {
+	for _, svc := range rs.svcs[host] {
+		for _, unit := range unitsForService(svc) {
+			logf("restarting %s", unit)
+			if err := cl.ctExec(vmid, shjoin("systemctl", "restart", unit), cmdOpts{}); err != nil {
+				if errors.Is(err, errCancelled) {
+					return err
+				}
+				return fmt.Errorf("restart of %s failed (journalctl -u %s in the container)", unit, unit)
+			}
+		}
+	}
+	if err := installAdminSSH(cl, vmid); err != nil {
+		return fmt.Errorf("the admin SSH key is not installed on %s (journalctl -u %s in the container). SSH logins will be refused until it is", host, adminSSHSvc)
+	}
+	return nil
 }
 
 // cmdRotate: nixlxc rotate <host>
@@ -252,8 +269,16 @@ func warnUnusedNASPaths(cfg *Config, apps []string) {
 // PlanUpdate brings a running container up to date with the repo: it adds
 // the mount points container.conf has and the container lacks (which takes a
 // restart), makes the Proxmox Console open a shell, and switches it to the
-// host's current configuration. Size, network and secrets are left alone.
+// host's current configuration. Size, network and secrets are left alone, except
+// that the CA gets its key again when its certificate changes.
 func (b *backend) PlanUpdate(ctx context.Context, host string) (state.Plan, error) {
+	return b.planUpdate(ctx, host, false)
+}
+
+// planUpdate: sendSecrets also sends the host's secrets, before the switch:
+// the CA doesn't start with a key that belongs to another certificate, and a
+// service that doesn't start fails the switch.
+func (b *backend) planUpdate(ctx context.Context, host string, sendSecrets bool) (state.Plan, error) {
 	p := state.Plan{Title: "Update " + host,
 		Summary: "Switches the container to this repo's configuration and adds missing mount points. Only services that changed are restarted. Data and secrets stay as they are."}
 	if err := b.repo.ValidateHost(host); err != nil {
@@ -278,6 +303,24 @@ func (b *backend) PlanUpdate(ctx context.Context, host string) (state.Plan, erro
 	if blocker != "" {
 		p.Blockers = append(p.Blockers, blocker)
 		return p, nil
+	}
+	if host == caHost && b.repo.tlsReady() && !sendSecrets {
+		same, err := b.repo.caHasRepoCert(ctx, cl, ct)
+		if err != nil {
+			return p, err
+		}
+		sendSecrets = !same
+	}
+	if offline(conf) {
+		if err := requireCmds("nix", "nix-store", "tar"); err != nil {
+			return p, err
+		}
+		p.Steps = append(p.Steps, offlineBuildStep(host))
+	}
+	if sendSecrets {
+		p.NeedsRole = state.Viewer
+		p.Summary = "Switches the container to this repo's configuration and sends its secrets. Its data stays as it is."
+		p.Steps = append(p.Steps, state.PlanStep{Target: "Proton Pass", Action: "Read the secrets of " + host})
 	}
 	store, err := findBackupStore(ctx, cl, ct.Node)
 	if err != nil {
@@ -357,8 +400,11 @@ func (b *backend) PlanUpdate(ctx context.Context, host string) (state.Plan, erro
 	if w := unpushedWarning(src); w != "" {
 		p.Warnings = append(p.Warnings, w)
 	}
+	if sendSecrets {
+		p.Steps = append(p.Steps, state.PlanStep{Target: host, Action: "Replace its secrets", Detail: "In " + secretsDirInCT + ", readable by root only. The services that read them are restarted after the switch."})
+	}
 	if offline(conf) {
-		p.Steps = append(p.Steps, offlineSteps(host)...)
+		p.Steps = append(p.Steps, offlineSwitchStep(host))
 	} else {
 		p.Steps = append(p.Steps, rebuildSteps(host, src)...)
 	}
@@ -366,6 +412,22 @@ func (b *backend) PlanUpdate(ctx context.Context, host string) (state.Plan, erro
 		return p, nil
 	}
 	p.Run = b.runner(func(ctx context.Context) error {
+		// What can fail without the container comes first.
+		systems, err := buildOffline(b.repo, cl, src, ct.Node, []string{host}, map[string]ContainerConf{host: conf})
+		if err != nil {
+			return fmt.Errorf("%w. Nothing was changed", err)
+		}
+		var rs *renderSet
+		if sendSecrets {
+			if rs, err = newRenderSet(); err != nil {
+				return err
+			}
+			defer rs.Close()
+			stepf("Reading the secrets from Proton Pass")
+			if err := b.renderHosts(rs, []string{host}); err != nil {
+				return err
+			}
+		}
 		if store != nil {
 			stepf("Backing up %s", host)
 			if err := backupCT(cl, store, ct.Node, ct.VMID); err != nil {
@@ -402,12 +464,23 @@ func (b *backend) PlanUpdate(ctx context.Context, host string) (state.Plan, erro
 				return fmt.Errorf("%s: setting the console mode failed: %w", host, err)
 			}
 		}
+		if sendSecrets {
+			stepf("Sending the secrets to %s", host)
+			if err := pushSecrets(cl, rs, host, ct.VMID); err != nil {
+				return err
+			}
+		}
 		stepf("Switching %s to the new configuration", host)
-		if err := switchCT(b.repo, cl, src, host, ct.VMID, conf); err != nil {
+		if err := switchCT(b.repo, cl, src, host, ct.VMID, conf, systems[host]); err != nil {
 			if errors.Is(err, errCancelled) {
 				return err
 			}
 			return fmt.Errorf("%s: the rebuild failed (%w). See the output above. The container is still running", host, err)
+		}
+		if sendSecrets {
+			if err := useNewSecrets(cl, rs, host, ct.VMID); err != nil {
+				return err
+			}
 		}
 		logf("%s is up to date", host)
 		return nil

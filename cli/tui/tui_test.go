@@ -1046,3 +1046,32 @@ func TestPortsAndHostSettings(t *testing.T) {
 	hostIndex(t, h, "vaultwarden")
 	h.contains("set up before nixlxc recorded its settings", "update waiting")
 }
+
+// A host on the certificate network only has no tailnet to join or leave.
+func TestOfflineHost(t *testing.T) {
+	h := newHarness(t, fakebackend.Options{}, 130, 40, Options{})
+	hostIndex(t, h, "immich")
+	h.m.inv.Hosts[h.m.hosts.cur].Offline = true
+	h.m.inv.Hosts[h.m.hosts.cur].Tailnet = false
+	h.contains("Off: it is only on the certificate network")
+	h.lacks("include in the tailnet", "name and port 80")
+	for _, k := range []string{"t", "e", "j"} {
+		h.press(k)
+		h.contains("immich is only on the certificate network, so it can't join the tailnet.")
+	}
+	if c := h.calls("SaveHost"); len(c) != 0 || len(h.m.modals) != 0 {
+		t.Errorf("saved: %v", c)
+	}
+}
+
+// Saving drops the fields no template uses, so the box says which.
+func TestEntryNamesFieldsItDeletes(t *testing.T) {
+	h := newHarness(t, fakebackend.Options{Session: state.Editor}, 110, 40, Options{Tab: TabSecrets})
+	for i, r := range h.m.secRows() {
+		if r.field >= 0 && h.m.items[r.item].Fields[r.field].Name == "ADMIN_TOKEN" {
+			h.m.secrets.cur = i
+		}
+	}
+	h.press("e")
+	h.contains("Set ADMIN_TOKEN", "Saving deletes OLD_ADMIN_TOKEN from this item")
+}

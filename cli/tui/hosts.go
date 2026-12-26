@@ -69,7 +69,13 @@ func (m *model) containerCell(h state.HostSpec) cell {
 	return cell{lvWarn, hs.Status}
 }
 
+// offlineText follows the name of a host without internet.
+const offlineText = "is only on the certificate network, so it can't join the tailnet."
+
 func (m *model) tailnetCell(h state.HostSpec) cell {
+	if h.Offline {
+		return cell{lvUnknown, "off"}
+	}
 	hs := m.hostState(h.Name)
 	if hs == nil {
 		return cell{lvUnknown, "not checked"}
@@ -450,6 +456,9 @@ func (t *hostsTab) detailLines(m *model, h state.HostSpec, w int) []string {
 			tl = th.mark(lvUnknown, tailnetOff(h), 0)
 		}
 	}
+	if h.Offline {
+		tl = th.mark(lvUnknown, "Off: it "+offlineText, 0)
+	}
 	l = append(l, m.kv("Tailnet", tl, w)...)
 	l = append(l, m.serviceLines(h, w)...)
 
@@ -563,11 +572,13 @@ func (t *hostsTab) hints(m *model) []hint {
 			hs = append(hs, hint{"j", "join the tailnet"})
 		}
 	}
-	hs = append(hs, hint{"e", "name and port 80"})
-	if h.Tailnet {
-		hs = append(hs, hint{"t", "leave out of the tailnet"})
-	} else {
-		hs = append(hs, hint{"t", "include in the tailnet"})
+	if !h.Offline {
+		hs = append(hs, hint{"e", "name and port 80"})
+		if h.Tailnet {
+			hs = append(hs, hint{"t", "leave out of the tailnet"})
+		} else {
+			hs = append(hs, hint{"t", "include in the tailnet"})
+		}
 	}
 	hs = append(hs, hint{"r", "refresh"})
 	return hs
@@ -700,6 +711,10 @@ func (t *hostsTab) key(m *model, k tea.KeyPressMsg) tea.Cmd {
 		if m.refuseWhileRunning() {
 			return nil
 		}
+		if h.Offline {
+			m.setFlash(lvUnknown, h.Name+" "+offlineText)
+			return nil
+		}
 		s := hostSettings(h)
 		s.Tailnet = !s.Tailnet
 		return m.saveHost(h, s, false, nil)
@@ -707,9 +722,17 @@ func (t *hostsTab) key(m *model, k tea.KeyPressMsg) tea.Cmd {
 		if m.refuseWhileRunning() {
 			return nil
 		}
+		if h.Offline {
+			m.setFlash(lvUnknown, h.Name+" "+offlineText)
+			return nil
+		}
 		m.pushModal(newHostModal(h))
 		return nil
 	case "j":
+		if h.Offline {
+			m.setFlash(lvUnknown, h.Name+" "+offlineText)
+			return nil
+		}
 		if !h.Tailnet {
 			m.setFlash(lvUnknown, h.Name+" is left out of the tailnet. Press t to include it first.")
 			return nil
