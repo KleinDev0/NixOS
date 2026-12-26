@@ -139,6 +139,9 @@
         builtins.mapAttrs (_: cfg: cfg.config.system.build.toplevel) self.nixosConfigurations
         // {
           inherit nixlxc;
+          headscale-policy = pkgs.callPackage ./hosts/headscale/policy-check.nix {
+            inherit (self.nixosConfigurations.headscale) config;
+          };
         };
 
       formatter.x86_64-linux = nixpkgs.legacyPackages.x86_64-linux.nixfmt;

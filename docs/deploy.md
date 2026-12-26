@@ -616,9 +616,8 @@ nixlxc join music            # joins only if not already on the tailnet
 nixlxc join --force music    # log out and re-register
 ```
 
-If you add an ACL policy to Headscale later, give `tag:services` an owner in
-`tagOwners`, or tagged keys may be refused. With no policy (the current setup)
-they work as-is.
+The access policy has to know `tag:services` (`tagOwners`), which it does. See
+[Who can reach what](#who-can-reach-what-the-access-policy).
 
 **Networking:** with `--ostype unmanaged`, Proxmox doesn't configure networking
 inside the container, so NixOS runs DHCP on `eth0` (`modules/lxc.nix`). For a
@@ -627,36 +626,85 @@ stable address, set `HWADDR` in `container.conf` and add a DHCP reservation.
 **Bind mounts** (`MP0=` in `container.conf`): see [NAS storage](#nas-storage-truenas).
 NAS mounts always carry `shared=1` so the container can be migrated.
 
-### Tailscale SSH needs a Headscale policy (off for now)
+### Who can reach what: the access policy
 
-Every host runs `tailscale up --ssh`, but Headscale ships no SSH rules unless its
-policy has an `ssh` section. With no policy, it sends every node an empty rule
-list and Tailscale SSH refuses all connections. (Read in the pinned Headscale
-0.29.9 source, `hscontrol/policy/v2/filter.go`.) Until then, use OpenSSH
-(`ssh admin@<host>`, also over the tailnet), which works either way.
+`hosts/headscale/policy.nix` says who may open what on the tailnet. **Anything not
+listed there is blocked.**
 
-To turn it on, a policy like this works. It passed `headscale policy check` on
-the pinned version:
+| From | To | Ports |
+|---|---|---|
+| everyone's own devices | the servers (`tag:services`) | 80, 443 and the apps' own ports |
+| the admin's devices (`group:admins`) | the servers | also 22 (OpenSSH) |
+| everyone's own devices | their own other devices | all |
 
-```json
-{
-  "tagOwners": { "tag:services": [] },
-  "ssh": [
-    { "action": "accept", "src": ["autogroup:member"], "dst": ["tag:services"], "users": ["admin"] }
-  ]
-}
+Servers can't open connections to each other or to anyone's devices. Nobody reaches
+another person's devices.
+
+**The app ports aren't in the file.** They are the ports each host opens on `tailscale0`
+in its own config. Headscale only learns about a new one when it is updated itself, so
+after you add or change a port, update that host and `headscale`.
+
+**The admin** is the Headscale user `klein`. The unit `headscale-admin-user` creates it
+if it is missing and never changes or removes a user. A device counts as the admin's only
+if it joined as that user: check with `headscale nodes list`.
+
+**To change the policy:**
+
+1. Edit `policy.nix`. A rule (`grants`) has `src` (who), `dst` (to what) and `ip` (which
+   ports, like `tcp:443`). Use tags, groups and ports only: the repo is public.
+2. Run `nix flake check`. It starts Headscale with the new policy on made-up devices. A
+   mistake in the policy, or a server that can reach something, fails the check. If you
+   change who may do what on purpose, change `policy-check.nix` with it.
+3. Commit, push, and press `u` on `headscale`.
+
+Headscale restarts for a new policy, which takes a few seconds. Devices stay connected to
+each other meanwhile and get the new rules when it is back. The rules are for new
+connections: one that is already open can stay open until it is closed.
+
+See the rules in use with `headscale policy get` in the container.
+
+**If it locks you out.** `headscale` itself isn't on the tailnet, so the policy can't
+block the way in: use `ssh admin@<its LAN address>`, the container's Console in Proxmox, or
+`pct enter <VMID>` on its node. Then, as root:
+
+```sh
+nixos-rebuild switch --rollback    # the version before
+journalctl -u headscale -n 50      # if Headscale doesn't start, this says why
 ```
 
-- It has no `acls` or `grants`, so Headscale keeps allowing all traffic between
-  nodes, as it does today. Adding either one switches to deny-by-default.
-- `tag:services` must stay in `tagOwners`, or minting tagged pre-auth keys fails.
-- **Think about who this lets in.** Any device of any Headscale user gets a shell
-  as `admin`, without an SSH key. `admin` has passwordless sudo, so that is root
-  on every server.
+Undo the change in the repo too, or the nightly upgrade brings it back.
 
-To apply it, save it as `hosts/headscale/policy.hujson` and set
-`services.headscale.settings.policy = { mode = "file"; path = ./policy.hujson; };`.
-It names no domains or people, so it can live in the repo.
+**Never let two Headscale users be called `klein`.** At once nobody is an admin any more, and
+the next time Headscale starts, it refuses to (`multiple users found`). This happens when
+`klein` logs in through a login provider (OIDC), which makes a new user. Before that first
+login:
+
+1. Remove `systemd.services.headscale-admin-user` from `policy.nix`. In `policy-check.nix`, put
+   `headscale users create klein` in place of the two lines that run it. Update `headscale`.
+2. `headscale users rename --name klein --new-name klein-old`
+3. Log in, then log your other devices out and in again. Until then they belong to
+   `klein-old`: not an admin, and cut off from your devices that have already moved.
+
+If it already happened and Headscale still runs, only rename the old one, by its number:
+`headscale users list`, then `headscale users rename --identifier <ID> --new-name klein-old`.
+If it doesn't start any more, rename it in the database, as root in the container:
+
+```sh
+systemctl stop headscale
+nix shell nixpkgs#sqlite -c sqlite3 /var/lib/headscale/db.sqlite \
+  "UPDATE users SET name = 'klein-old' WHERE name = 'klein' AND provider_identifier IS NULL"
+systemctl start headscale
+```
+
+### Tailscale SSH stays off
+
+The policy has no `ssh` section, so Tailscale SSH refuses everyone. With one, people on the
+tailnet would get a shell without an SSH key, and `admin` has passwordless sudo.
+
+**For now, SSH to a server's tailnet address doesn't work at all.** Every host runs with
+`tailscale up --ssh`, and then Tailscale answers port 22 on the tailnet itself, so OpenSSH
+never sees the connection. Use the server's LAN address. To get OpenSSH on the tailnet, turn
+the `--ssh` flag off (`modules/tailscale.nix` and the join in `cli/tailnet.go`).
 
 ### First rollout order
 
@@ -729,9 +777,9 @@ restore it in Proxmox, or run `nixos-rebuild switch --rollback` in the container
 ### Ports, the tailnet name and port 80
 
 The **Hosts** tab lists what listens in each running container: the port, the service,
-and where it can be reached from. Tailscale lets *all* tailnet traffic in ahead of the
-container's firewall, so everything that doesn't listen on localhost only is reachable
-from the tailnet; the firewall decides about the local network.
+and where it can be reached from. Tailscale lets tailnet traffic in ahead of the
+container's firewall, so on the tailnet the [access policy](#who-can-reach-what-the-access-policy)
+decides who reaches a port; the firewall decides about the local network.
 
 `e` changes two settings in the host's `container.conf`:
 
@@ -862,6 +910,7 @@ Tailscale keys aren't rotated: they're minted per join.
       with a new `nixpkgs-<name>` input in `flake.nix` and `site.pinnedPkgs` in `modules/base.nix`.
 - [ ] Add `<name> = { };` to `hosts` in `flake.nix`.
 - [ ] Open service ports only on `tailscale0`: `networking.firewall.interfaces.tailscale0.allowedTCPPorts`.
+      The access policy lets everyone's devices in on these ports. Update `headscale` too, or they stay blocked.
 - [ ] `hosts/<name>/container.conf` with sizing (keys and defaults: `confDefaults` in `cli/repo.go`).
 - [ ] If it keeps data on the NAS:
   - [ ] `MP0=/mnt/nas/<app>,mp=<path>,shared=1` (add `ro=1` if it only reads)

@@ -40,6 +40,8 @@ let
   '';
 in
 {
+  imports = [ ./policy.nix ]; # who may reach what
+
   services.headscale = {
     enable = true;
     package = pinned.headscale.headscale;
