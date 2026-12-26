@@ -136,15 +136,19 @@ in
     ip46tables -w -N authentik-no-lan 2>/dev/null || true
     ip46tables -w -F authentik-no-lan
     ip46tables -w -A authentik-no-lan -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
-    ip46tables -w -A authentik-no-lan -p udp -m multiport --dports 53,67,547 -j RETURN
+    # Only what the base firewall needs too (no multiport, no REJECT): a rule that the
+    # node's kernel lacks would stop the script before the inbound firewall is in place.
+    for port in 53 67 547; do
+      ip46tables -w -A authentik-no-lan -p udp --dport "$port" -j RETURN
+    done
     ip46tables -w -A authentik-no-lan -p tcp --dport 53 -j RETURN
-    for net in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16; do
-      iptables -w -A authentik-no-lan -d "$net" -j REJECT
+    for net in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 224.0.0.0/4; do
+      iptables -w -A authentik-no-lan -d "$net" -j DROP
     done
     # TCP and UDP only: IPv6 itself needs ICMP to its neighbours.
-    for net in fc00::/7 fe80::/10; do
-      ip6tables -w -A authentik-no-lan -d "$net" -p tcp -j REJECT
-      ip6tables -w -A authentik-no-lan -d "$net" -p udp -j REJECT
+    for net in fc00::/7 fe80::/10 ff00::/8; do
+      ip6tables -w -A authentik-no-lan -d "$net" -p tcp -j DROP
+      ip6tables -w -A authentik-no-lan -d "$net" -p udp -j DROP
     done
     ip46tables -w -C OUTPUT -o eth0 -j authentik-no-lan 2>/dev/null \
       || ip46tables -w -A OUTPUT -o eth0 -j authentik-no-lan

@@ -37,6 +37,19 @@ let
         exit 1
       fi
     done
+    # A mistake here would otherwise only show after nixlxc has reported success.
+    if [[ "''${HEADSCALE_OIDC_ISSUER:-none}" != none ]]; then
+      if [[ ! "$HEADSCALE_OIDC_ISSUER" =~ ^https?://[^/]+/ ]]; then
+        echo "HEADSCALE_OIDC_ISSUER must be \"none\" or a full address, starting with https://" >&2
+        exit 1
+      fi
+      for v in HEADSCALE_OIDC_CLIENT_ID HEADSCALE_OIDC_CLIENT_SECRET; do
+        if [[ "''${!v:-none}" == none ]]; then
+          echo "$v is not set, but HEADSCALE_OIDC_ISSUER is" >&2
+          exit 1
+        fi
+      done
+    fi
   '';
 in
 {

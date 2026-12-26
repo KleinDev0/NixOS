@@ -579,7 +579,7 @@ Proton Pass, not in the repo.
 
 **Every host joins unless you leave it out.** `t` on the Hosts tab switches it; it is
 saved as `TAILNET=yes` or `TAILNET=no` in the host's `container.conf`. `headscale` is
-left out: it runs the tailnet and isn't a member. Reach it with `ssh admin@<its LAN
+left out because it runs the tailnet, and `authentik` because it is public. Reach them with `ssh admin@<its LAN
 address>` or `pct enter`. The services of `immich` and `music` only listen on the
 tailnet, so leaving those out makes them unreachable.
 
@@ -770,6 +770,8 @@ pre-auth keys. Your domains go into the dashboards and Proton Pass, never into t
 - Someone new who joins reaches the servers on port 80, 443 and the apps' own ports, and their
   own other devices. They don't reach SSH or other people's devices. See the
   [access policy](#who-can-reach-what-the-access-policy).
+- An Authentik administrator can log in as anyone, so also as `klein`. Protect `akadmin` and your
+  own user with MFA.
 - Authentik itself isn't on the tailnet, so the access policy doesn't concern it. It is reached
   through Pangolin.
 - Taking someone out of `tailnet` stops new logins only. Remove their devices in Headscale too.
