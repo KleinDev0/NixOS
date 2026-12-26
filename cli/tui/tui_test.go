@@ -1051,7 +1051,7 @@ func TestPortsAndHostSettings(t *testing.T) {
 	hostIndex(t, h, "immich")
 	h.contains("Port 80", "leads nowhere. Press e", "Open ports", "2283/tcp", "Immich server (immich)", "5432/tcp", "inside only", "22/tcp", "tailnet and LAN")
 	h.press("e")
-	h.contains("Settings of immich", "Name on the tailnet", "Listening now", "2283   Immich server (immich)", "Push to GitHub too")
+	h.contains("Settings of immich", "Name on the tailnet", "Listening now", "2283   Immich server (immich)", "Push the change too")
 	// A name that can't be one is refused, and nothing is lost.
 	h.typeText("_x")
 	h.press("enter")

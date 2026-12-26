@@ -36,10 +36,6 @@ func rootTemplate() *Template {
 	return &Template{Rel: tlsDir, Vault: rootVault, Item: rootItem, Fields: []Field{{Var: rootKeyField, Name: rootKeyField}}}
 }
 
-func rawURL(file string) string {
-	return "https://raw.githubusercontent.com/" + githubRepo + "/" + mainBranch + "/" + file
-}
-
 func (r *Repo) readCert(file string) (*x509.Certificate, error) {
 	b, err := os.ReadFile(filepath.Join(r.Root, filepath.FromSlash(file)))
 	if err != nil {
@@ -65,13 +61,11 @@ func (r *Repo) readCA() (root, inter *x509.Certificate, err error) {
 	return root, inter, err
 }
 
-// published: the certificates on GitHub's main branch are the ones here. It
+// published: the certificates on the origin's main branch are the ones here. It
 // compares with what git last fetched, after trying to fetch.
 func (r *Repo) published(ctx context.Context) state.Tri {
 	// Not longer than this: the rest of the tab waits for it.
-	fctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	_, _ = r.git(fctx, "fetch", "--quiet", "origin", mainBranch)
-	cancel()
+	r.fetchOrigin(ctx, mainBranch)
 	for _, f := range []string{rootPEMFile, rootDERFile, intermediateFile} {
 		want, err := r.git(ctx, "hash-object", "--", f)
 		if err != nil {
@@ -89,9 +83,19 @@ func (r *Repo) published(ctx context.Context) state.Tri {
 }
 
 func (b *backend) TLS(ctx context.Context) (state.TLSSnapshot, error) {
-	snap := state.TLSSnapshot{At: time.Now(), CertURL: rawURL(rootDERFile), PEMURL: rawURL(rootPEMFile)}
+	snap := state.TLSSnapshot{At: time.Now()}
 	s, err := b.repo.tlsSettings()
 	if err != nil {
+		return snap, err
+	}
+	from, err := b.repo.source()
+	if err != nil {
+		return snap, err
+	}
+	if snap.CertURL, err = b.repo.rawURL(rootDERFile); err != nil {
+		return snap, err
+	}
+	if snap.PEMURL, err = b.repo.rawURL(rootPEMFile); err != nil {
 		return snap, err
 	}
 	snap.Domain = s.Domain
@@ -146,13 +150,13 @@ func (b *backend) TLS(ctx context.Context) (state.TLSSnapshot, error) {
 	add(state.TLSKeys, "Make the root certificate", keys, keysNote)
 	switch snap.Published {
 	case state.Yes:
-		add(state.TLSPublish, "Put it on GitHub", state.Yes, "The hosts and your devices can get it.")
+		add(state.TLSPublish, "Put it on "+from.place(), state.Yes, "The hosts and your devices can get it.")
 	default:
-		note := "The hosts update from GitHub, and your devices download it there."
+		note := "The hosts update from " + from.place() + ", and your devices download it there."
 		if root == nil {
 			note = "After it is made."
 		}
-		add(state.TLSPublish, "Put it on GitHub", state.No, note)
+		add(state.TLSPublish, "Put it on "+from.place(), state.No, note)
 	}
 
 	caDone, caNote := state.Unknown, "Not checked."
@@ -609,8 +613,12 @@ func (p *PassSession) ensureVault(name string) error {
 
 // planPublish pushes the certificates to the branch hosts and devices read.
 func (b *backend) planPublish(ctx context.Context) (state.Plan, error) {
-	p := state.Plan{Title: "Put the root certificate on GitHub",
-		Summary: "The repo is public. The certificate is made to be shared: it can't sign anything."}
+	from, err := b.repo.source()
+	if err != nil {
+		return state.Plan{}, err
+	}
+	p := state.Plan{Title: "Put the root certificate on " + from.place(),
+		Summary: "Everyone who can read the repo sees it. The certificate is made to be shared: it can't sign anything."}
 	if !b.repo.tlsReady() {
 		p.Blockers = append(p.Blockers, "Make the root certificate first.")
 		return p, nil
@@ -632,7 +640,7 @@ func (b *backend) planPublish(ctx context.Context) (state.Plan, error) {
 		return p, nil
 	}
 	ahead, _ := b.repo.git(ctx, "log", "--format=%h %s", "origin/"+mainBranch+"..HEAD")
-	p.Steps = append(p.Steps, state.PlanStep{Target: "GitHub", Action: "Push " + mainBranch, Detail: "These commits: " + strings.ReplaceAll(ahead, "\n", "; ") + "."})
+	p.Steps = append(p.Steps, state.PlanStep{Target: from.place(), Action: "Push " + mainBranch, Detail: "These commits: " + strings.ReplaceAll(ahead, "\n", "; ") + "."})
 	p.Warnings = append(p.Warnings, "Every host takes this over in its next nightly upgrade.")
 	p.Run = b.runner(func(ctx context.Context) error {
 		stepf("Pushing")

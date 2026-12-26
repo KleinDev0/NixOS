@@ -61,6 +61,10 @@ These work without the dashboard, also in scripts:
       Shows the NAS mounts on every node, then offers to set up what is
       missing and to create missing .nas markers. With --check it only
       shows them.
+  nixlxc git
+      Moves this repo, and the hosts' nightly upgrades, from GitHub to your
+      own Gitea. It checks first that every host can reach it, shows the
+      plan and asks. Afterwards it says which hosts have changed over.
   nixlxc help
       Shows this text.
   nixlxc help api
@@ -191,6 +195,8 @@ func (a *App) run(cmd string, args []string) error {
 		return a.cmdJoin(args)
 	case "update":
 		return a.cmdUpdate(args)
+	case "git":
+		return a.cmdGit(args)
 	case "nas":
 		return a.cmdNAS(args)
 	case "setup":

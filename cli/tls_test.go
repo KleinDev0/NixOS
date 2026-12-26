@@ -6,6 +6,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -200,5 +201,38 @@ func TestOfflineHostSettings(t *testing.T) {
 	}
 	if spec, err := b.hostSpec(caHost); err != nil || !spec.Offline {
 		t.Errorf("%+v %v", spec, err)
+	}
+}
+
+func TestCertNetworkClients(t *testing.T) {
+	const f = `{"domain":"c2","bridge":"certnet","zone":"certs","tag":50,"mtu":1450,"prefixLength":24,"addresses":{"ca":"10.50.0.2","music":"10.50.0.3"},"clients":{%s}}`
+	s, err := parseTLSSettings([]byte(fmt.Sprintf(f, `"headscale":"10.50.0.6"`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(s.hosts(), " "); got != "ca headscale music" {
+		t.Errorf("hosts: %s", got)
+	}
+	if got := strings.Join(s.serviceHosts(), " "); got != "music" {
+		t.Errorf("a client got a certificate: %s", got)
+	}
+	for _, c := range []string{`"headscale":"10.50.0.3"`, `"music":"10.50.0.6"`, `"headscale":"10.51.0.6"`, `"headscale":"8.8.8.8"`} {
+		if _, err := parseTLSSettings([]byte(fmt.Sprintf(f, c))); err == nil {
+			t.Errorf("accepted clients %s", c)
+		}
+	}
+}
+
+func TestRepoSource(t *testing.T) {
+	// The real one, which Nix reads too.
+	s, err := (&Repo{Root: ".."}).source()
+	if err != nil || s.place() == "" {
+		t.Fatal(s, err)
+	}
+	for _, c := range []string{`{}`, `{"source":"gitlab","github":"a/b","gitea":"a/b"}`, `{"source":"gitea","github":"a/b","gitea":"a/../b"}`,
+		`{"source":"gitea","github":"a/b","gitea":"b"}`, `{"source":"gitea","github":"a/b","gitea":"a/b","x":1}`} {
+		if _, err := parseRepoSource([]byte(c)); err == nil {
+			t.Errorf("accepted %s", c)
+		}
 	}
 }

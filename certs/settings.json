@@ -8,6 +8,11 @@
   "addresses": {
     "ca": "10.50.0.2",
     "music": "10.50.0.3",
-    "immich": "10.50.0.4"
+    "immich": "10.50.0.4",
+    "gitea": "10.50.0.5"
+  },
+  "clients": {
+    "headscale": "10.50.0.6",
+    "authentik": "10.50.0.7"
   }
 }

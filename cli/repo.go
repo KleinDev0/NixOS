@@ -18,10 +18,9 @@ import (
 )
 
 const (
-	githubRepo     = "KleinDev0/NixOS" // where public-repo containers build from
-	templateHost   = "lxc-template"    // base image, never deployed
-	headscaleHost  = "headscale"       // deployed first; mints tailnet keys
-	commonTarget   = "common"          // secrets/common: rendered for every host
+	templateHost   = "lxc-template" // base image, never deployed
+	headscaleHost  = "headscale"    // deployed first; mints tailnet keys
+	commonTarget   = "common"       // secrets/common: rendered for every host
 	nasRoot        = "/mnt/nas"
 	nasMarker      = ".nas"
 	nixosBin       = "/run/current-system/sw/bin"
@@ -278,7 +277,7 @@ func pctCreateArgs(vmid, host string, c ContainerConf) []string {
 	args := []string{
 		"create", vmid, c["TEMPLATE"],
 		"--hostname", host,
-		"--description", "NixOS: nixosConfigurations." + host + " (github.com/" + githubRepo + ")",
+		"--description", "NixOS: nixosConfigurations." + host,
 		"--ostype", "unmanaged",
 		"--unprivileged", "1",
 		"--features", "nesting=1",

@@ -13,6 +13,7 @@
     # Auto-upgrade never touches these, so the main service only changes when
     # you choose to change it.
     nixpkgs-authentik.url = "github:NixOS/nixpkgs/nixos-26.11";
+    nixpkgs-gitea.url = "github:NixOS/nixpkgs/nixos-26.11";
     nixpkgs-headscale.url = "github:NixOS/nixpkgs/nixos-26.11";
     nixpkgs-newt.url = "github:NixOS/nixpkgs/nixos-26.11";
     nixpkgs-immich.url = "github:NixOS/nixpkgs/nixos-26.11";
@@ -39,6 +40,7 @@
             ./cli
             ./secrets
             ./certs
+            ./repo.json
             (lib.fileset.fileFilter (f: f.name == "container.conf") ./hosts)
           ];
         };
@@ -85,6 +87,7 @@
       hosts = {
         authentik = { };
         ca = { };
+        gitea = { };
         headscale = { };
         immich = { };
         music = { };

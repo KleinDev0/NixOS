@@ -249,7 +249,7 @@ func (hm *hostModal) view(m *model, w int) (string, []string, []hint) {
 	l := []string{
 		row(0, "Name on the tailnet", hm.in[0].view(th, hm.focus == 0 && !hm.saving, w-lw-2)),
 		row(1, "Port 80 leads to port", hm.in[1].view(th, hm.focus == 1 && !hm.saving, w-lw-2)),
-		row(2, "Push to GitHub too", push+th.dim.Render("  (space switches)")),
+		row(2, "Push the change too", push+th.dim.Render("  (space switches)")),
 		"",
 	}
 	if e := m.services[hm.h.Name]; e != nil && e.src.have {

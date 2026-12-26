@@ -28,7 +28,7 @@ func TestCertsSetup(t *testing.T) {
 	// No device can get the certificate yet.
 	h = newHarness(t, fakebackend.Options{TLSDone: 2}, 130, 40, Options{Tab: TabCerts})
 	h.press("end")
-	h.contains("The certificate is not on GitHub yet.")
+	h.contains("The certificate is not published yet.")
 	h.lacks(fakebackend.FakeCertURL)
 }
 

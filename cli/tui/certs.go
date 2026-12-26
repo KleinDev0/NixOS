@@ -229,7 +229,7 @@ func (t *certsTab) deviceLines(m *model, d *device, w, h int) []string {
 	th := m.th
 	l := []string{th.title.Render(d.name)}
 	if m.tls.Published != state.Yes {
-		return append(l, wrapIndent(th.glyph(lvUnknown, 0)+" ", "The certificate is not on GitHub yet. Finish the setup steps first.", w)...)
+		return append(l, wrapIndent(th.glyph(lvUnknown, 0)+" ", "The certificate is not published yet. Finish the setup steps first.", w)...)
 	}
 	if d.phone {
 		// The code only where all of it is visible: not cut off by the

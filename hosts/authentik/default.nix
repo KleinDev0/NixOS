@@ -131,6 +131,8 @@ in
 
   # This host is public, so it may not open connections to the local network,
   # except for DNS and DHCP. Answers still go out, so SSH from the LAN works.
+  # The certificate network (eth1) is left out: only Gitea and the CA answer there,
+  # and this host gets the repo from Gitea over it.
   # Private addresses only: a LAN device's public IPv6 address isn't covered.
   networking.firewall.extraCommands = ''
     ip46tables -w -N authentik-no-lan 2>/dev/null || true

@@ -35,6 +35,7 @@ it, so nixlxc never asks for it and refuses a value typed for it.
 | authentik | newt | `NEWT_ID` | `pass://PassCLI/authentik-newt/NEWT_ID` | `secrets/authentik/newt.env.tmpl` |
 | authentik | newt | `NEWT_SECRET` | `pass://PassCLI/authentik-newt/NEWT_SECRET` | `secrets/authentik/newt.env.tmpl` |
 | ca | step-ca-keys | `INTERMEDIATE_KEY_B64` | `pass://PassCLI/ca-step-ca-keys/INTERMEDIATE_KEY_B64` | `secrets/ca/step-ca-keys.env.tmpl` (made by the Certs tab) |
+| gitea | gitea | `GITEA_ADMIN_PASSWORD` | `pass://PassCLI/gitea-gitea/GITEA_ADMIN_PASSWORD` | `secrets/gitea/gitea.env.tmpl` (generate it; only used to make the account) |
 | headscale | headscale | `HEADSCALE_SERVER_URL` | `pass://PassCLI/headscale-headscale/HEADSCALE_SERVER_URL` | `secrets/headscale/headscale.env.tmpl` |
 | headscale | headscale | `HEADSCALE_DNS_BASE_DOMAIN` | `pass://PassCLI/headscale-headscale/HEADSCALE_DNS_BASE_DOMAIN` | `secrets/headscale/headscale.env.tmpl` |
 | headscale | headscale | `HEADSCALE_OIDC_ISSUER` | `pass://PassCLI/headscale-headscale/HEADSCALE_OIDC_ISSUER` | `secrets/headscale/headscale.env.tmpl` (`none` until Authentik is set up) |

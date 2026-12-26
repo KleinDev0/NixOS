@@ -46,5 +46,7 @@ in
     inherit tailnetName;
     webPort = if webPort == null then "" else webPort;
     everywhere = ports fw;
+    # Where its nightly upgrade gets this repo ("github" or "gitea").
+    repo = (builtins.fromJSON (builtins.readFile ../repo.json)).source;
   };
 }

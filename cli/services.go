@@ -260,8 +260,12 @@ func (b *backend) SaveHost(ctx context.Context, host string, s state.HostSetting
 const noReply = "@users.noreply.github.com"
 
 func (r *Repo) git(ctx context.Context, args ...string) (string, error) {
+	return r.gitEnv(ctx, nil, args...)
+}
+
+func (r *Repo) gitEnv(ctx context.Context, env []string, args ...string) (string, error) {
 	var out, e bytes.Buffer
-	err := runCmd("git", args, cmdOpts{ctx: ctx, dir: r.Root, stdout: &out, stderr: &e, env: append(scrubbedEnv(), "GIT_TERMINAL_PROMPT=0")})
+	err := runCmd("git", args, cmdOpts{ctx: ctx, dir: r.Root, stdout: &out, stderr: &e, env: append(append(scrubbedEnv(), "GIT_TERMINAL_PROMPT=0"), env...)})
 	if err != nil && !errors.Is(err, errCancelled) {
 		err = errors.New(lastLine(e.String()))
 	}

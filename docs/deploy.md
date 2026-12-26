@@ -62,6 +62,7 @@ nixlxc rotate <host>
 nixlxc join [--force] <host>
 nixlxc update <host>
 nixlxc nas [--check]
+nixlxc git                           # move this repo from GitHub to Gitea, and see who followed
 nixlxc help api                      # how to create the read-only Proxmox API token
 ```
 
@@ -353,10 +354,12 @@ A deploy always uses the repo as it is on your dev box, committed or not:
   `git add` a new file first (Nix ignores it otherwise). It commits, stashes and
   pushes nothing. No GitHub credential ever goes into a container.
 
-**Push it afterwards.** Every night each container rebuilds itself from
-`site.flakeUrl`, the default branch on GitHub, which undoes configuration that
-isn't there. The deploy plan names the files that differ. This upgrade would stop
-working on a private repo.
+**Push it afterwards.** Every night each container rebuilds itself from the main branch, on
+GitHub or on Gitea (`repo.json`), which undoes configuration that isn't there. The deploy
+plan names the files that differ.
+
+Once the repo is [on Gitea](#our-own-git-server-gitea), a deploy or update always copies the
+checkout in. So nixlxc can repair every host, Gitea included, while Gitea is down.
 
 ### NAS storage (TrueNAS)
 
@@ -373,11 +376,12 @@ and bind-mounted into its container. Nothing appears in the Proxmox storage menu
 | Navidrome | `<pool>/data/navidrome` (music library) | `/mnt/nas/navidrome` | `/srv/music` (read-only) | `102002` / `102002` |
 | Headscale (nightly copies only) | `<pool>/data/headscale` | `/mnt/nas/headscale` | `/var/backup/headscale` (read-write) | `100000` / `100000` |
 | Authentik (nightly dumps only) | `<pool>/data/authentik` | `/mnt/nas/authentik` | `/var/backup/authentik` (read-write) | `100071` / `100071` |
+| Gitea (nightly copies only) | `<pool>/data/gitea` | `/mnt/nas/gitea` | `/var/backup/gitea` (read-write) | `102003` / `102003` |
 
 Why 102001: the containers are unprivileged, so a uid N inside is uid 100000+N
 outside. Immich runs as uid 2001 and Navidrome as 2002, pinned in Nix so they
 never change. Headscale's copies are stored as the container's root (100000). Authentik's dumps
-belong to PostgreSQL, which is uid 71 on every NixOS.
+belong to PostgreSQL, which is uid 71 on every NixOS. Gitea runs as uid 2003.
 
 **On TrueNAS, once per app:**
 
@@ -490,6 +494,9 @@ container's own disk, not the NAS, so restore its database dump inside the conta
   dataset; the one before it is kept as `authentik.prev.sql.gz`. **It holds the signing keys
   and password hashes**, so keep that dataset private. Run one now with
   `systemctl start postgresqlBackup-authentik` in the container.
+- **Gitea** is copied every night at 02:30: repositories, database and settings, as
+  `gitea-<date>.tar.gz` on its NAS dataset, the newest 14. **The archives hold its keys**, so
+  keep that dataset private (mode `0700`). Every clone of this repo is a copy of it as well.
 - **Navidrome**'s own database (users, playlists, play counts) is not copied anywhere.
 - The containers themselves aren't backed up: a deploy rebuilds them.
 
@@ -779,7 +786,7 @@ pre-auth keys. Your domains go into the dashboards and Proton Pass, never into t
 - If Authentik is down, joined devices keep working. Headscale looks for it only when it
   starts, for two minutes. If it gave up (`journalctl -u headscale`), restart it.
 - The container can't open connections to private addresses on the local network, except
-  for DNS and DHCP.
+  for DNS and DHCP. On the certificate network it reaches Gitea and the CA, nothing else.
 - Authentik is pinned and public, so update it soon after a security release:
   `nix flake update nixpkgs-authentik`.
 
@@ -832,7 +839,7 @@ you accept first:
    nixlxc uses the API token if it may change SDN (`nixlxc help api`), root SSH otherwise.
 2. **Make the root certificate**: the keys are made in memory and stored in Proton Pass.
    This needs the browser login. The public certificates are committed to `certs/`.
-3. **Put it on GitHub**: pushes `main`. Hosts and devices get the certificate from there.
+3. **Put it on GitHub** (or Gitea, once the repo is there): pushes `main`. Hosts and devices get the certificate from there.
 4. **Set up the CA container**. Its system is built on your dev box first, so a build that
    fails leaves nothing behind.
 5. **Use the domain on the tailnet**: sets Headscale's `HEADSCALE_DNS_BASE_DOMAIN`. Full
@@ -865,12 +872,60 @@ shows a certificate that ends within 14 days.
 
 **Changing the domain.** Set `domain` in `certs/settings.json`, commit it, and go through the
 steps again. The root is limited to its domain, so this makes a new root, and every
-device needs that one.
+device needs that one. If the repo is on Gitea, also update every host on the Hosts tab: a host
+with the old root doesn't trust Gitea any more and gets no changes. `nixlxc git` names those.
 
-**Adding a service.** Give the host an address in `certs/settings.json`, set
+**Adding a service.** Give the host an address in `certs/settings.json` (under `addresses`; `clients` is for hosts that only have to
+reach Gitea), set
 `site.https.port` in its `default.nix`, push, and do its step on the Certs tab. The CA has to
 know the service's name, so step 4 is open again too. The same goes for a service whose
 tailnet name changes.
+
+### Our own Git server: Gitea
+
+`gitea` holds this repo instead of GitHub, so nobody outside can read how things are set up.
+On the tailnet it is called `git`: `https://git.<domain>`, or `http://git` for a device that
+doesn't accept our certificate.
+
+**How a host gets the repo.** Before each nightly upgrade it copies `main` to its own disk:
+
+1. over the tailnet, at the name (`git.<domain>`, from MagicDNS),
+2. if that fails, over the certificate network, at Gitea's address in `certs/settings.json`,
+3. if that fails too, it uses the copy from last time. It then still gets package updates.
+
+Both ways are HTTPS and accept only our own CA's certificate for that name, so nothing else can
+pose as Gitea. `headscale` and `authentik` aren't on the tailnet and always take the second way. So does every
+other host as soon as the [access policy](#who-can-reach-what-the-access-policy) is in use,
+because that keeps servers apart. Leave it like that.
+
+The packages themselves (nixpkgs) still come from GitHub and cache.nixos.org. They are public.
+
+**Who can do what.** Everything on the tailnet and the certificate network can read the repo
+without a login: the hosts have no password for it. So secrets still don't belong in it. **Whoever
+can write to `main` controls every server.** Only your account can: `klein`, with the password from
+Proton Pass or your usual SSH key. Turn on two-factor login in Gitea under Settings > Security.
+
+**Set it up:**
+
+1. On TrueNAS: the dataset and NFS share for `gitea` (see [NAS storage](#nas-storage-truenas)).
+   Then the **NAS** tab, `A`.
+2. **Secrets** tab: fill in `GITEA_ADMIN_PASSWORD` (`ctrl+g` makes one).
+3. **Certs** tab, `n`: updates the CA, which has to learn the new name, and then deploys `gitea`.
+   This also makes the account, adds your SSH key and makes the empty repository.
+4. **Hosts** tab, `u` on every other host. `headscale` and `authentik` get their card on the certificate network.
+5. `nixlxc git`. It checks that every host reaches Gitea and that you can push to it. Then it
+   pushes the repo there, makes it this checkout's `origin`, and pushes to GitHub one last time.
+   That last push tells the hosts to go to Gitea from then on.
+6. The next day, `nixlxc git` again. When it says that every host follows Gitea, make the
+   GitHub repository private or delete it.
+
+What was public on GitHub may have been copied by others. Moving doesn't undo that.
+
+**Going back:** set `source` in `repo.json` to `github`, push to both, and update the hosts.
+
+**If Gitea is lost:** remove its container, deploy it again, and push from any clone:
+`git push origin main`. That is all the hosts need. Accounts, issues and other repositories are in
+the archives on the NAS; Gitea's documentation describes how to restore a dump.
 
 ### Getting into a container without the tailnet
 
@@ -934,12 +989,14 @@ Tailscale keys aren't rotated: they're minted per join.
 - [ ] `hosts/<name>/default.nix` with the service config. Pin its primary package
       with a new `nixpkgs-<name>` input in `flake.nix` and `site.pinnedPkgs` in `modules/base.nix`.
 - [ ] Add `<name> = { };` to `hosts` in `flake.nix`.
+- [ ] Give it an address in `certs/settings.json`: under `addresses` with HTTPS, otherwise under
+      `clients`. Without one it can't get this repo from Gitea, and `nix flake check` says so.
 - [ ] Open service ports only on `tailscale0`: `networking.firewall.interfaces.tailscale0.allowedTCPPorts`.
       The access policy lets everyone's devices in on these ports. Update `headscale` too, or they stay blocked.
 - [ ] `hosts/<name>/container.conf` with sizing (keys and defaults: `confDefaults` in `cli/repo.go`).
 - [ ] If it keeps data on the NAS:
   - [ ] `MP0=/mnt/nas/<app>,mp=<path>,shared=1` (add `ro=1` if it only reads)
-  - [ ] pin the service's uid/gid in `default.nix` (next free: 2003)
+  - [ ] pin the service's uid/gid in `default.nix` (next free: 2004)
   - [ ] `site.nas.<app> = { path = ...; units = [ ... ]; };` (the marker guard)
   - [ ] on TrueNAS: child dataset under `data`, owner `100000+uid`, NFS share
   - [ ] **NAS** tab > apply (or `nixlxc nas`) after pushing: mounts it on every node and creates the `.nas` marker
