@@ -12,6 +12,7 @@
     #   nix flake update nixpkgs-headscale
     # Auto-upgrade never touches these, so the main service only changes when
     # you choose to change it.
+    nixpkgs-authentik.url = "github:NixOS/nixpkgs/nixos-26.11";
     nixpkgs-headscale.url = "github:NixOS/nixpkgs/nixos-26.11";
     nixpkgs-newt.url = "github:NixOS/nixpkgs/nixos-26.11";
     nixpkgs-immich.url = "github:NixOS/nixpkgs/nixos-26.11";
@@ -83,6 +84,7 @@
       # `nixlxc deploy` and must match hosts/<name>/ and secrets/<name>/.
       hosts = {
         ca = { };
+        authentik = { };
         headscale = { };
         immich = { };
         music = { };

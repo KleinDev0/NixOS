@@ -30,8 +30,16 @@ it, so nixlxc never asks for it and refuses a value typed for it.
 |---|---|---|---|---|
 | *(all hosts)* | admin-ssh | `ADMIN_SSH_KEY` | `pass://PassCLI/admin-ssh/ADMIN_SSH_KEY` | `secrets/common/admin-ssh.env.tmpl` |
 | ca | step-ca-keys | `INTERMEDIATE_KEY_B64` | `pass://PassCLI/ca-step-ca-keys/INTERMEDIATE_KEY_B64` | `secrets/ca/step-ca-keys.env.tmpl` (made by the Certs tab) |
+| authentik | authentik | `AUTHENTIK_SECRET_KEY` | `pass://PassCLI/authentik-authentik/AUTHENTIK_SECRET_KEY` | `secrets/authentik/authentik.env.tmpl` (generate it) |
+| authentik | authentik | `AUTHENTIK_BOOTSTRAP_PASSWORD` | `pass://PassCLI/authentik-authentik/AUTHENTIK_BOOTSTRAP_PASSWORD` | `secrets/authentik/authentik.env.tmpl` (generate it; only read on the first start) |
+| authentik | newt | `PANGOLIN_ENDPOINT` | `pass://PassCLI/authentik-newt/PANGOLIN_ENDPOINT` | `secrets/authentik/newt.env.tmpl` |
+| authentik | newt | `NEWT_ID` | `pass://PassCLI/authentik-newt/NEWT_ID` | `secrets/authentik/newt.env.tmpl` |
+| authentik | newt | `NEWT_SECRET` | `pass://PassCLI/authentik-newt/NEWT_SECRET` | `secrets/authentik/newt.env.tmpl` |
 | headscale | headscale | `HEADSCALE_SERVER_URL` | `pass://PassCLI/headscale-headscale/HEADSCALE_SERVER_URL` | `secrets/headscale/headscale.env.tmpl` |
 | headscale | headscale | `HEADSCALE_DNS_BASE_DOMAIN` | `pass://PassCLI/headscale-headscale/HEADSCALE_DNS_BASE_DOMAIN` | `secrets/headscale/headscale.env.tmpl` |
+| headscale | headscale | `HEADSCALE_OIDC_ISSUER` | `pass://PassCLI/headscale-headscale/HEADSCALE_OIDC_ISSUER` | `secrets/headscale/headscale.env.tmpl` (`none` until Authentik is set up) |
+| headscale | headscale | `HEADSCALE_OIDC_CLIENT_ID` | `pass://PassCLI/headscale-headscale/HEADSCALE_OIDC_CLIENT_ID` | `secrets/headscale/headscale.env.tmpl` (the same) |
+| headscale | headscale | `HEADSCALE_OIDC_CLIENT_SECRET` | `pass://PassCLI/headscale-headscale/HEADSCALE_OIDC_CLIENT_SECRET` | `secrets/headscale/headscale.env.tmpl` (the same) |
 | headscale | newt | `PANGOLIN_ENDPOINT` | `pass://PassCLI/headscale-newt/PANGOLIN_ENDPOINT` | `secrets/headscale/newt.env.tmpl` |
 | headscale | newt | `NEWT_ID` | `pass://PassCLI/headscale-newt/NEWT_ID` | `secrets/headscale/newt.env.tmpl` |
 | headscale | newt | `NEWT_SECRET` | `pass://PassCLI/headscale-newt/NEWT_SECRET` | `secrets/headscale/newt.env.tmpl` |
@@ -46,7 +54,7 @@ Headscale refuses to start until the real values are present.
 **Shared items** (`secrets/common/`) are rendered for every host. Right now that's
 only `admin-ssh`, your SSH public key. Check or fill it on the **Secrets** tab
 (`nixlxc secrets audit common`).
-Headscale and Immich themselves need no secrets: Headscale generates its own keys in
+Headscale (apart from its login provider) and Immich need no secrets: Headscale generates its own keys in
 `/var/lib/headscale`, and Immich talks to its local PostgreSQL over a Unix socket.
 
 ## The internal CA's keys

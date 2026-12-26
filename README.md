@@ -6,6 +6,7 @@ Each container runs one service, and everything lives in this flake.
 | Host        | Service                       | Pinned (manual update)  | Reachable via                |
 |-------------|-------------------------------|-------------------------|------------------------------|
 | `ca`        | step-ca (internal CA)         | none                    | Its own network only         |
+| `authentik` | Authentik + Pangolin Newt     | authentik, fosrl-newt   | Public, through Pangolin only |
 | `headscale` | Headscale + Pangolin Newt     | headscale, fosrl-newt   | Public, through Pangolin only |
 | `immich`    | Immich (+ machine learning)   | immich                  | Tailnet, port 2283 and HTTPS |
 | `music`     | Navidrome                     | navidrome               | Tailnet, port 4533 and HTTPS |
@@ -17,7 +18,7 @@ Each container runs one service, and everything lives in this flake.
 - **Locked down**: inbound is default-deny. Only TCP 22 (OpenSSH) is open.
   Service ports are opened on `tailscale0` only. No ping.
   SSH accepts keys only, for the admin user only. No root login, no passwords.
-- **Tailscale everywhere**: every host joins the Headscale tailnet with Tailscale SSH, unless its `container.conf` says `TAILNET=no` (headscale itself does).
+- **Tailscale everywhere**: every host joins the Headscale tailnet with Tailscale SSH, unless its `container.conf` says `TAILNET=no` (headscale and authentik do).
   Tailscale SSH stays closed until Headscale has an SSH policy (see docs/deploy.md).
   OpenSSH stays available as the fallback.
 - **Auto-updates, except the primary service**: hosts rebuild nightly with the base

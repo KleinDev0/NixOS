@@ -16,7 +16,12 @@
 # /mnt/nas/headscale -> /var/backup/headscale. NFS share Mapall 100000/100000.
 #
 # Pinned (manual updates only): headscale, newt.
-{ config, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 let
   pinned = config.site.pinnedPkgs;
   envFile = "${config.site.secretsDir}/headscale.env";
@@ -55,6 +60,15 @@ in
         ];
       };
       logtail.enabled = false;
+      # New devices log in at Authentik (hosts/authentik). Its address and the
+      # client come from the env file (HEADSCALE_OIDC_*).
+      oidc = {
+        # Devices that have already joined must not depend on Authentik.
+        only_start_if_oidc_is_available = false;
+        # The group in Authentik whose members may join.
+        allowed_groups = [ "tailnet" ];
+        pkce.enabled = true;
+      };
     };
   };
 
@@ -62,6 +76,25 @@ in
     EnvironmentFile = envFile;
     ExecStartPre = [ requireRuntimeSettings ];
   };
+
+  # Headscale looks for the login provider once, when it starts, and does without
+  # it until the next restart if it isn't there. After a power cut Authentik takes
+  # longer to start, so give it about two minutes. "none" means not set up yet.
+  systemd.services.headscale.script = lib.mkBefore ''
+    if [[ "''${HEADSCALE_OIDC_ISSUER:-none}" == none ]]; then
+      unset HEADSCALE_OIDC_ISSUER HEADSCALE_OIDC_CLIENT_ID HEADSCALE_OIDC_CLIENT_SECRET
+    else
+      deadline=$((SECONDS + 120))
+      until ${lib.getExe pkgs.curl} -fsS -m 30 -o /dev/null \
+        "''${HEADSCALE_OIDC_ISSUER%/}/.well-known/openid-configuration"; do
+        if ((SECONDS >= deadline)); then
+          echo "the login provider doesn't answer; starting without it" >&2
+          break
+        fi
+        sleep 5
+      done
+    fi
+  '';
 
   # A copy that never looks finished unless it is: made and checked on the local
   # disk, then moved into place on the NAS. The newest 14 are kept.

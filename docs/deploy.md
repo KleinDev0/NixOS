@@ -372,10 +372,12 @@ and bind-mounted into its container. Nothing appears in the Proxmox storage menu
 |---|---|---|---|---|
 | Immich | `<pool>/data/immich` | `/mnt/nas/immich` | `/var/lib/immich` (read-write) | `102001` / `102001` |
 | Navidrome | `<pool>/data/navidrome` (music library) | `/mnt/nas/navidrome` | `/srv/music` (read-only) | `102002` / `102002` |
+| Authentik (nightly dumps only) | `<pool>/data/authentik` | `/mnt/nas/authentik` | `/var/backup/authentik` (read-write) | `100071` / `100071` |
 
 Why 102001: the containers are unprivileged, so a uid N inside is uid 100000+N
 outside. Immich runs as uid 2001 and Navidrome as 2002, pinned in Nix so they
-never change. Headscale's copies are stored as the container's root (100000).
+never change. Headscale's copies are stored as the container's root (100000). Authentik's dumps
+belong to PostgreSQL, which is uid 71 on every NixOS.
 
 **On TrueNAS, once per app:**
 
@@ -383,7 +385,7 @@ never change. Headscale's copies are stored as the container's root (100000).
    *Per-app export paths*) with the **Generic** preset (not SMB:
    that makes names case-insensitive and uses Windows-style permissions).
 2. Set the dataset's owner to the same numeric IDs as in the table, mode `0700`
-   for Immich and Headscale. TrueNAS doesn't need users with those names. The Navidrome library
+   for Immich, Headscale and Authentik. TrueNAS doesn't need users with those names. The Navidrome library
    only has to be readable (world-readable is fine).
 3. Add an **NFS share** for that dataset:
    - **Mapall User** and **Mapall Group**: the IDs from the table. Required:
@@ -484,6 +486,10 @@ container's own disk, not the NAS, so restore its database dump inside the conta
   on the container's disk, because SQLite can't be trusted on NFS. **The archives hold
   the server's private key**, so keep that dataset private. Run one now with
   `systemctl start headscale-backup` in the container.
+- **Authentik**'s database is dumped every night at 02:30 as `authentik.sql.gz` on its NAS
+  dataset; the one before it is kept as `authentik.prev.sql.gz`. **It holds the signing keys
+  and password hashes**, so keep that dataset private. Run one now with
+  `systemctl start postgresqlBackup-authentik` in the container.
 - **Navidrome**'s own database (users, playlists, play counts) is not copied anywhere.
 - The containers themselves aren't backed up: a deploy rebuilds them.
 
@@ -499,6 +505,15 @@ systemctl start headscale
 ```
 
 Devices only stay enrolled if the key comes along and the URL stays the same.
+
+**Restore Authentik.** In the container, as root. This replaces its database:
+
+```sh
+systemctl stop authentik
+sudo -u postgres dropdb authentik
+gunzip -c /var/backup/authentik/authentik.sql.gz | sudo -u postgres psql -v ON_ERROR_STOP=1
+systemctl start authentik
+```
 
 ## 2. Deploying a container
 
@@ -651,6 +666,49 @@ It names no domains or people, so it can live in the repo.
    (Tailscale clients can't do browser SSO). Check that the Headscale URL now answers.
    (This is done in the UI on purpose: declaring it in Nix would put the domain in the repo.)
 3. Deploy `immich` and `music`. They join automatically with keys minted on `headscale`.
+
+### Logging in with Authentik
+
+New devices log in to the tailnet at Authentik, in the browser. Servers still join with
+pre-auth keys. Everything here happens in the dashboards, because it names your domains.
+
+1. **Headscale's fields**: on the Secrets tab, set the three `HEADSCALE_OIDC_*` fields to
+   `none` for now. Headscale then runs as before, and `rotate` keeps working.
+2. **Newt**: create a new site in Pangolin for this host. Fill in `authentik-newt` and
+   `authentik-authentik` (`ctrl+g` generates both values of the second).
+3. **NAS**: create the dataset (table above) and apply it on the NAS tab.
+4. **Deploy** `authentik`. The first start takes a few minutes. Before it is public, open it
+   through a tunnel: `ssh -L 9000:127.0.0.1:9000 admin@<its LAN address>`, then
+   `http://localhost:9000`. Log in as `akadmin` with the bootstrap password.
+5. **In Authentik**:
+   - Make your own user and add it to `authentik Admins`.
+   - *Flows > default-authentication-flow*: set the MFA validation stage to force users to set
+     one up. By default, users without one skip it.
+   - Make a group named exactly `tailnet`. Only its members may join.
+   - *Applications > Create with provider*: OAuth2, slug `headscale`, confidential, redirect URI
+     (strict) `https://<headscale's domain>/oidc/callback`, a signing key, **no** encryption key.
+6. **In Pangolin**: publish Authentik's domain as an HTTP resource on the new site, targeting
+   `127.0.0.1:9000`, with **SSO / authentication off**.
+   Then log in there and add a passkey and a second way in to your user and to `akadmin`. Not
+   earlier: a passkey only works on the address it was made on.
+7. **Headscale**: `nixlxc update headscale` first, so that the group is enforced. Then set the
+   `HEADSCALE_OIDC_*` fields and run `nixlxc rotate headscale`. The issuer is
+   `https://<authentik's domain>/application/o/headscale/`, with the slash at the end.
+8. **Try one spare device** before your own: `tailscale up --login-server=<Headscale URL>`.
+
+**What to know.**
+
+- Devices that already joined stay, under their old Headscale user. Authentik makes a new
+  user; a device moves to it when it logs out and in again.
+- Taking someone out of `tailnet` stops new logins only. Remove their devices in Headscale too.
+- Without an access policy, everyone who joins reaches every device. Add one before you
+  let others in.
+- If Authentik is down, joined devices keep working. Headscale looks for it only when it
+  starts, for two minutes. If it gave up (`journalctl -u headscale`), restart it.
+- The container can't open connections to private addresses on the local network, except
+  for DNS and DHCP.
+- Authentik is pinned and public, so update it soon after a security release:
+  `nix flake update nixpkgs-authentik`.
 
 ### Updating a running container
 
