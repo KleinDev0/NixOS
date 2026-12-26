@@ -264,7 +264,7 @@ func (hm *helpModal) view(m *model, w int) (string, []string, []hint) {
 		sec("Secrets")
 		row("c", "log in to Proton Pass and check every item")
 		row("f", "enter the next missing value")
-		row("e", "change the selected field (or enter)")
+		row("e", "change the selected field (or enter); for a value the Certs tab makes, go there")
 		row("", "Each value is saved as soon as you confirm it.")
 		row("l", "log out of Proton Pass")
 	case m.tab == TabNAS:
@@ -700,21 +700,18 @@ func (m *model) onSecretSaved(msg secretSavedMsg) tea.Cmd {
 	}
 	s.wipe()
 	m.closeModalWhere(func(md modal) bool { return md == modal(s) })
-	missing := 0
 	for i := range m.items {
 		if m.items[i].Vault == msg.item.Vault && m.items[i].Item == msg.item.Item {
 			m.items[i] = msg.item
 		}
-		for _, f := range m.items[i].Fields {
-			if f.State == state.FieldMissing && !m.isSaving(&m.items[i], f.Name) {
-				missing++
-			}
-		}
 	}
 	text := msg.field + " is saved in Proton Pass."
-	if missing > 0 {
+	switch missing, certs := m.missingFields(); {
+	case missing > 0:
 		text += fmt.Sprintf(" %d still missing: press f for the next one.", missing)
-	} else {
+	case certs != "":
+		text += " Only " + certs + " is missing. The Certs tab makes it: press 5."
+	default:
 		text += " Nothing is missing any more."
 	}
 	m.setFlash(lvGood, text)

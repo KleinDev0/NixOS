@@ -821,7 +821,8 @@ func git(args []string) int {
 
 var reCTConfig = regexp.MustCompile(`^get /nodes/([a-z0-9-]+)/lxc/([0-9]+)/config --output-format json$`)
 
-// ctConfig: the container's config, with the mpN entries it was created with.
+// ctConfig: the container's config, with the mpN entries and the console mode
+// it was created with or was given later.
 func ctConfig(node, id string) int {
 	c, ok := loadCT(id)
 	if !ok || c.Node != node {
@@ -832,7 +833,7 @@ func ctConfig(node, id string) int {
 	var args []string
 	readJSON(filepath.Join(dir, "created", id+".json"), &args)
 	for i, a := range args {
-		if strings.HasPrefix(a, "--mp") && i+1 < len(args) {
+		if (strings.HasPrefix(a, "--mp") || a == "--cmode") && i+1 < len(args) {
 			cfg[strings.TrimPrefix(a, "--")] = args[i+1]
 		}
 	}

@@ -23,6 +23,8 @@ pass-cli docs contradict themselves on whether field names are case-sensitive).
 **What each value is and where to get it** is written above its line in the
 template (`# What:` / `# Get it:`), and nixlxc shows it right before asking for
 the value. `# gen: base64-32` marks values it can generate for you (`ctrl+g` in the dashboard, `:gen` in line mode).
+`# gen: certs-tab` marks a key that has to match a certificate. Only the **Certs** tab can make
+it, so nixlxc never asks for it and refuses a value typed for it.
 
 | Host | Service | Variable | Reference | Template |
 |---|---|---|---|---|
@@ -97,7 +99,7 @@ identity in `/var/lib/tailscale`. Re-join or reprovision with
 
 - Never put a value in a `.tmpl` file. A value line is always
   `KEY={{ pass://PassCLI/<item>/<field> }}`, optionally preceded by
-  `# What:`, `# Get it:` and `# gen: base64-32` lines (no domains or names in them).
+  `# What:`, `# Get it:` and `# gen:` lines (`base64-32` or `certs-tab`; no domains or names in them).
 - In Nix, refer to secret **paths** only: `EnvironmentFile`, `environmentFile`,
   `passwordFile` and other `*File` options. Never a Nix string, never
   `builtins.readFile`, never an option that takes the value itself.

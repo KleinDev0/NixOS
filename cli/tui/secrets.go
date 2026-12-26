@@ -41,6 +41,41 @@ func fieldSentence(s state.FieldState) string {
 	return "Not checked yet."
 }
 
+// certsFieldSentence is fieldSentence for a value only the Certs tab makes.
+func certsFieldSentence(it *state.ItemAudit, s state.FieldState) string {
+	switch s {
+	case state.FieldMissing:
+		return "No value. The Certs tab makes it."
+	case state.FieldPlaceholder:
+		return "Still a placeholder. The Certs tab makes the real value."
+	case state.FieldNotHidden:
+		host := "all"
+		if len(it.UsedBy) == 1 {
+			host = it.UsedBy[0]
+		}
+		return "Stored in a visible field in Proton Pass. To hide it, run: nixlxc secrets update " + host
+	}
+	return fieldSentence(s)
+}
+
+// missingFields: how many values the user still has to fill in, and the last
+// missing one that the Certs tab makes ("" for none).
+func (m *model) missingFields() (n int, certs string) {
+	for i := range m.items {
+		it := &m.items[i]
+		for _, f := range it.Fields {
+			switch {
+			case f.State != state.FieldMissing || m.isSaving(it, f.Name):
+			case f.FromCertsTab:
+				certs = f.Name
+			default:
+				n++
+			}
+		}
+	}
+	return n, certs
+}
+
 func (m *model) itemCell(it *state.ItemAudit) cell {
 	switch it.State {
 	case state.ItemOK:
@@ -242,7 +277,11 @@ func (t *secretsTab) detailLines(m *model, r secRow, w int) []string {
 	case r.field >= 0:
 		f := it.Fields[r.field]
 		l = append(l, th.title.Render(f.Name)+th.dim.Render(" in "+where))
-		l = append(l, wrapIndent(th.glyph(fieldLevel(f.State), 0)+" ", fieldSentence(f.State), w)...)
+		says := fieldSentence(f.State)
+		if f.FromCertsTab {
+			says = certsFieldSentence(it, f.State)
+		}
+		l = append(l, wrapIndent(th.glyph(fieldLevel(f.State), 0)+" ", says, w)...)
 		l = append(l, "")
 		if f.What != "" {
 			l = append(l, m.kv("What", f.What, w)...)
@@ -250,7 +289,10 @@ func (t *secretsTab) detailLines(m *model, r secRow, w int) []string {
 		if f.GetIt != "" {
 			l = append(l, m.kv("Get it", f.GetIt, w)...)
 		}
-		if f.CanGenerate {
+		switch {
+		case f.FromCertsTab:
+			l = append(l, m.kv("", th.dim.Render("It has to match a certificate, so it can't be typed in. Press e to go to the Certs tab."), w)...)
+		case f.CanGenerate:
 			l = append(l, m.kv("", th.dim.Render("nixlxc can generate a random value."), w)...)
 		}
 		l = append(l, m.kv("Used by", usedByText(it), w)...)
@@ -308,10 +350,13 @@ func (t *secretsTab) hints(m *model) []hint {
 		hs = append(hs, hint{"f", "fill in the next missing one"})
 		rows := m.secRows()
 		if t.cur < len(rows) && rows[t.cur].stale == "" {
-			if rows[t.cur].field >= 0 {
+			if r := rows[t.cur]; r.field >= 0 && !m.items[r.item].Fields[r.field].FromCertsTab {
 				hs = append(hs, hint{"e", "change this field"})
 			}
 		}
+	}
+	if rows := m.secRows(); m.certsField(rows, t.cur) >= 0 {
+		hs = append(hs, hint{"e", "go to the Certs tab"})
 	}
 	if m.b.Session() != state.NoRole {
 		hs = append(hs, hint{"l", "log out"})
@@ -388,7 +433,7 @@ func (t *secretsTab) key(m *model, k tea.KeyPressMsg) tea.Cmd {
 				continue
 			}
 			it := &m.items[r.item]
-			if f := it.Fields[r.field]; f.State == state.FieldMissing && !m.isSaving(it, f.Name) {
+			if f := it.Fields[r.field]; f.State == state.FieldMissing && !f.FromCertsTab && !m.isSaving(it, f.Name) {
 				return t.enter(m, n)
 			}
 		}
@@ -396,9 +441,17 @@ func (t *secretsTab) key(m *model, k tea.KeyPressMsg) tea.Cmd {
 			m.setFlash(lvBusy, "Nothing else is missing. The last values are still being saved.")
 			return nil
 		}
+		if _, certs := m.missingFields(); certs != "" {
+			m.setFlash(lvWarn, "Only "+certs+" is missing. The Certs tab makes it: press 5.")
+			return nil
+		}
 		m.setFlash(lvGood, "Nothing is missing. Every field has a value.")
 		return nil
 	case "e", "enter":
+		if f := m.certsField(rows, t.cur); f >= 0 {
+			m.toCertsTab(m.items[rows[t.cur].item].Fields[f].Name)
+			return nil
+		}
 		if !m.audit.have {
 			m.setFlash(lvUnknown, "Check the items first (press c).")
 			return nil
@@ -426,6 +479,39 @@ func (t *secretsTab) key(m *model, k tea.KeyPressMsg) tea.Cmd {
 		return t.enter(m, t.cur)
 	}
 	return nil
+}
+
+// certsField: the field that row n stands for, if only the Certs tab can make
+// it, or -1. An item's own row stands for its only field. With duplicates it
+// is -1: those have to go first.
+func (m *model) certsField(rows []secRow, n int) int {
+	if n >= len(rows) || rows[n].stale != "" {
+		return -1
+	}
+	it, f := &m.items[rows[n].item], rows[n].field
+	if f < 0 && len(it.Fields) == 1 {
+		f = 0
+	}
+	if f < 0 || !it.Fields[f].FromCertsTab || it.State == state.ItemDuplicate {
+		return -1
+	}
+	return f
+}
+
+// toCertsTab goes to the step that makes the field's value, and says why.
+func (m *model) toCertsTab(field string) {
+	how := "Step 2 makes both."
+	for i, s := range m.tls.Steps {
+		if s.ID != state.TLSKeys {
+			continue
+		}
+		m.certs.cur, m.certs.detail = i, 0
+		if s.Done == state.Yes {
+			how = "To replace both, press i."
+		}
+	}
+	m.tab = TabCerts
+	m.setFlash(lvUnknown, field+" has to match a certificate. "+how)
 }
 
 // enter moves to the field on row n and asks for its value. The login comes

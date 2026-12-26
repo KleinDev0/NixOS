@@ -11,6 +11,8 @@ package main
 //	# Get it: where to find or how to make it
 //	#   (lines starting with "#" and two or more spaces continue the one above)
 //	# gen: base64-32      (the CLI may offer to generate 32 random bytes)
+//	# gen: certs-tab      (it has to match a certificate, so only the Certs tab
+//	                       makes it; nobody types or generates it by itself)
 //
 // Comments never reach pass-cli: rendering uses a comment-free copy.
 
@@ -30,8 +32,20 @@ type Field struct {
 	Name  string // custom field name in the Proton Pass item
 	What  string
 	GetIt string
-	Gen   string // "" or "base64-32"
+	Gen   string // "", genRandom or genCertsTab
 }
+
+// The "# gen:" kinds.
+const (
+	genRandom   = "base64-32"
+	genCertsTab = "certs-tab"
+)
+
+// CanGenerate: a random value is valid.
+func (f Field) CanGenerate() bool { return f.Gen == genRandom }
+
+// FromCertsTab: only the Certs tab can make the value.
+func (f Field) FromCertsTab() bool { return f.Gen == genCertsTab }
 
 type Template struct {
 	Path    string // absolute
@@ -50,7 +64,7 @@ var (
 	reHelpCont = regexp.MustCompile(`^#[ \t]{2,}(\S.*?)[ \t]*$`)
 )
 
-var genKinds = map[string]bool{"base64-32": true}
+var genKinds = map[string]bool{genRandom: true, genCertsTab: true}
 
 // parseTemplate parses one template. All references must use the same vault
 // and item, and there must be at least one.
@@ -80,7 +94,7 @@ func parseTemplate(rd io.Reader, name string) (*Template, error) {
 					last = &pending.GetIt
 				case "gen":
 					if !genKinds[m[2]] {
-						return nil, fmt.Errorf("%s:%d: unknown gen kind %q (supported: base64-32)", name, n, m[2])
+						return nil, fmt.Errorf("%s:%d: unknown gen kind %q (supported: %s, %s)", name, n, m[2], genRandom, genCertsTab)
 					}
 					pending.Gen = m[2]
 					last = nil

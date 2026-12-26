@@ -35,7 +35,7 @@ HWADDR=BC:24:11:00:00:01
 		"--ostype unmanaged --unprivileged 1 --features nesting=1",
 		"--cores 4 --memory 8192 --swap 512 --rootfs local-lvm:16",
 		"--net0 name=eth0,bridge=vmbr0,ip=dhcp,tag=20,hwaddr=BC:24:11:00:00:01",
-		"--onboot 1 --cmode console --dev0 /dev/net/tun",
+		"--onboot 1 --cmode shell --dev0 /dev/net/tun",
 		"--mp0 /mnt/nas/immich,mp=/var/lib/immich,shared=1 --mp2 /srv/local,mp=/data",
 	} {
 		if !strings.Contains(args, want) {
@@ -76,6 +76,7 @@ func TestParseTemplate(t *testing.T) {
 FIRST={{ pass://PassCLI/host-svc/FIRST }}
 SECOND={{ pass://PassCLI/host-svc/SECOND_FIELD }}
 
+# gen: certs-tab
 # What: Third.
 # A plain comment in between.
 #   not a continuation after a plain comment
@@ -95,7 +96,7 @@ THIRD={{ pass://PassCLI/host-svc/THIRD }}
 	if g := tp.Fields[1]; g.Name != "SECOND_FIELD" || g.What != "" || g.Gen != "" {
 		t.Errorf("help must not leak to the next field: %+v", g)
 	}
-	if h := tp.Fields[2]; h.What != "Third." {
+	if h := tp.Fields[2]; h.What != "Third." || !h.FromCertsTab() || h.CanGenerate() || !f.CanGenerate() || f.FromCertsTab() {
 		t.Errorf("third: %+v", h)
 	}
 	stripped := string(tp.Stripped())

@@ -6,6 +6,7 @@ import (
 
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/KleinDev0/NixOS/cli/state"
 	"github.com/KleinDev0/NixOS/cli/tui/fakebackend"
 )
 
@@ -29,6 +30,64 @@ func TestCertsSetup(t *testing.T) {
 	h.press("end")
 	h.contains("The certificate is not on GitHub yet.")
 	h.lacks(fakebackend.FakeCertURL)
+}
+
+// The CA's key can't be typed in: the Secrets tab leads to the step that
+// makes it.
+func TestCertsTabMakesTheKey(t *testing.T) {
+	row := func(h *harness, name string) {
+		t.Helper()
+		for i, r := range h.m.secRows() {
+			if r.field >= 0 && h.m.items[r.item].Fields[r.field].Name == name {
+				h.m.secrets.cur = i
+				return
+			}
+		}
+		t.Fatalf("no field %s", name)
+	}
+	h := newHarness(t, fakebackend.Options{Session: state.Editor, CAKey: true}, 130, 50, Options{Tab: TabSecrets})
+	row(h, "CA_KEY")
+	h.contains("No value. The Certs tab makes it.", "It has to match a certificate", "e go to the Certs tab")
+	h.lacks("can generate a random value", "change this field")
+	// On the field, and on the row of its item.
+	for _, k := range []string{"e", "enter"} {
+		for up := 0; up < 2; up++ {
+			h.m.tab = TabSecrets
+			row(h, "CA_KEY")
+			h.m.secrets.cur -= up
+			h.m.certs.cur = 0
+			h.press(k)
+			if h.m.tab != TabCerts || h.m.certs.cur != 1 || len(h.m.modals) != 0 {
+				t.Fatalf("%s: tab %v, row %d, %d windows", k, h.m.tab, h.m.certs.cur, len(h.m.modals))
+			}
+			h.contains("CA_KEY has to match a certificate. Step 2 makes both.")
+			h.checkGeometry()
+		}
+	}
+	// f goes past it, and does not count it as something to type.
+	h.press("2", "home", "f")
+	h.contains("Set SECRET_KEY")
+	h.press("ctrl+g")
+	h.contains("SECRET_KEY is saved in Proton Pass. 2 still missing")
+	h.press("f", "ctrl+g", "f", "ctrl+g")
+	h.contains("Only CA_KEY is missing. The Certs tab makes it: press 5.")
+	h.press("home", "f")
+	h.contains("Only CA_KEY is missing. The Certs tab makes it: press 5.")
+	if len(h.m.modals) != 0 {
+		t.Fatal("f asked for the key")
+	}
+	for _, c := range h.calls("SaveSecret") {
+		if strings.Contains(c, "CA_KEY") {
+			t.Errorf("a value was saved: %s", c)
+		}
+	}
+
+	// Once it is made, the way to another one is to renew.
+	h = newHarness(t, fakebackend.Options{Session: state.Editor, CAKey: true, TLSDone: 2}, 130, 50, Options{Tab: TabSecrets})
+	row(h, "CA_KEY")
+	h.contains("It has a value")
+	h.press("e")
+	h.contains("CA_KEY has to match a certificate. To replace both, press i.")
 }
 
 func TestCertsDevices(t *testing.T) {

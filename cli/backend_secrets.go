@@ -39,7 +39,7 @@ func baseItemAudit(t *Template, usedBy []string) state.ItemAudit {
 	ia := state.ItemAudit{Vault: t.Vault, Item: t.Item, Service: t.Service, Template: t.Rel,
 		Common: strings.HasPrefix(t.Rel, "secrets/"+commonTarget+"/"), UsedBy: usedBy}
 	for _, f := range t.Fields {
-		ia.Fields = append(ia.Fields, state.FieldAudit{Name: f.Name, What: f.What, GetIt: f.GetIt, CanGenerate: f.Gen != ""})
+		ia.Fields = append(ia.Fields, state.FieldAudit{Name: f.Name, What: f.What, GetIt: f.GetIt, CanGenerate: f.CanGenerate(), FromCertsTab: f.FromCertsTab()})
 	}
 	return ia
 }
@@ -65,7 +65,11 @@ func auditToState(a *itemAudit, usedBy []string) state.ItemAudit {
 		ia.State = state.ItemOK
 	case stMissing:
 		ia.State = state.ItemMissing
-		ia.Issues = append(ia.Issues, fmt.Sprintf("The item %s doesn't exist yet. Create it with the values below.", a.t.Ref()))
+		how := "Create it with the values below."
+		if !hasTypedField(a.t) {
+			how = "The Certs tab makes it, in step 2."
+		}
+		ia.Issues = append(ia.Issues, fmt.Sprintf("The item %s doesn't exist yet. %s", a.t.Ref(), how))
 	case stDuplicate:
 		ia.State = state.ItemDuplicate
 		ia.DuplicateIDs = append([]string(nil), a.ids...)
@@ -84,7 +88,11 @@ func auditToState(a *itemAudit, usedBy []string) state.ItemAudit {
 			f.State = state.FieldUnknown
 		case need[f.Name]:
 			f.State = state.FieldMissing
-			if a.state != stMissing {
+			switch {
+			case a.state == stMissing:
+			case f.FromCertsTab:
+				ia.Issues = append(ia.Issues, fmt.Sprintf("%s has no value. The Certs tab makes it.", f.Name))
+			default:
 				ia.Issues = append(ia.Issues, fmt.Sprintf("%s has no value. Fill it in.", f.Name))
 			}
 		case a.notHidden[f.Name] != "":
@@ -163,6 +171,16 @@ func findTemplate(r *Repo, vault, item string) (*Template, error) {
 	return nil, fmt.Errorf("no secret template reads %s/%s", printable(vault), printable(item))
 }
 
+// hasTypedField: the template has a value for the user to fill in.
+func hasTypedField(t *Template) bool {
+	for _, f := range t.Fields {
+		if !f.FromCertsTab() {
+			return true
+		}
+	}
+	return false
+}
+
 // checkSecretWrite: what is wrong with w before anything is read, or nil.
 func checkSecretWrite(t *Template, w state.SecretWrite) error {
 	known := map[string]Field{}
@@ -174,7 +192,9 @@ func checkSecretWrite(t *Template, w state.SecretWrite) error {
 		switch {
 		case !ok:
 			return fmt.Errorf("%s has no field called %s. The template %s lists the fields it uses", t.Ref(), printable(n), t.Rel)
-		case in.Generate && f.Gen == "":
+		case f.FromCertsTab():
+			return fmt.Errorf("%s has to match a certificate, so it can't be typed in or generated here. The Certs tab makes both", n)
+		case in.Generate && !f.CanGenerate():
 			return fmt.Errorf("%s can't be generated: it has to be a value from elsewhere. %s", n, f.GetIt)
 		case !in.Generate && in.Value == "":
 			return fmt.Errorf("%s is empty. Type a value", n)

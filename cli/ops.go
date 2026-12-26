@@ -251,8 +251,8 @@ func warnUnusedNASPaths(cfg *Config, apps []string) {
 
 // PlanUpdate brings a running container up to date with the repo: it adds
 // the mount points container.conf has and the container lacks (which takes a
-// restart), and switches it to the host's current configuration. Size,
-// network and secrets are left alone.
+// restart), makes the Proxmox Console open a shell, and switches it to the
+// host's current configuration. Size, network and secrets are left alone.
 func (b *backend) PlanUpdate(ctx context.Context, host string) (state.Plan, error) {
 	p := state.Plan{Title: "Update " + host,
 		Summary: "Switches the container to this repo's configuration and adds missing mount points. Only services that changed are restarted. Data and secrets stay as they are."}
@@ -330,10 +330,17 @@ func (b *backend) PlanUpdate(ctx context.Context, host string) (state.Plan, erro
 			if ok, err := hasBridge(ctx, cl, ct.Node, s.Bridge); err != nil {
 				return p, err
 			} else if !ok {
-				p.Blockers = append(p.Blockers, fmt.Sprintf("%s has no certificate network (%s) yet. Set it up first, on the Certs tab.", ct.Node, s.Bridge))
+				p.Blockers = append(p.Blockers, noCertNetwork(host, ct.Node, s.Bridge))
 			}
 			p.Steps = append(p.Steps, state.PlanStep{Target: host, Action: "Add the certificate network", Detail: "A second network card on " + s.Bridge + ", which has no internet. No restart is needed."})
 		}
+	}
+	console, err := needsConsoleMode(out)
+	if err != nil {
+		return p, err
+	}
+	if console {
+		p.Steps = append(p.Steps, state.PlanStep{Target: host, Action: "Make the Proxmox Console open a shell", Detail: "Sets the console mode of container " + ct.VMID + " to " + consoleMode + ". No restart is needed."})
 	}
 	nas, err := nasPreflight(ctx, cl, cfg, ct.Node, host, conf)
 	if err != nil {
@@ -387,6 +394,12 @@ func (b *backend) PlanUpdate(ctx context.Context, host string) (state.Plan, erro
 			stepf("Adding the certificate network to %s", host)
 			if err := cl.run(ct.Node, shjoin(append([]string{"pct", "set", ct.VMID}, nicSet...)...), cmdOpts{}); err != nil {
 				return fmt.Errorf("%s: adding the certificate network failed: %w", host, err)
+			}
+		}
+		if console {
+			stepf("Setting the console mode of %s", host)
+			if err := cl.run(ct.Node, shjoin("pct", "set", ct.VMID, "--cmode", consoleMode), cmdOpts{}); err != nil {
+				return fmt.Errorf("%s: setting the console mode failed: %w", host, err)
 			}
 		}
 		stepf("Switching %s to the new configuration", host)

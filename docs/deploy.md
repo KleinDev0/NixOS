@@ -289,7 +289,9 @@ the field in its new state; press `f` again for the next. Proton Pass can take u
 saving fails, what you typed is kept so you can try again. An item may be filled in one field at a time;
 deploys that need it fail until it is complete. The entry box shows what it is and where to get it (the `# What:` / `# Get it:` lines of the
 template). Values are typed hidden, twice; where the template allows it
-(`# gen: base64-32`), `ctrl+g` makes 32 random bytes (base64). No value is ever shown, in the dashboard or anywhere else.
+(`# gen: base64-32`), `ctrl+g` makes 32 random bytes (base64). The CA's key (`# gen: certs-tab`)
+has to match a certificate, so it can't be typed in: `e` goes to the Certs tab, which makes it,
+and `f` and line mode skip it. No value is ever shown, in the dashboard or anywhere else.
 In line mode (`nixlxc secrets fix|update`), the same prompts take `:gen` and
 Enter.
 
@@ -504,7 +506,8 @@ nixlxc:
    Deployed hosts can't be selected. Named hosts that already exist are skipped,
    and two containers with the same name are an error.
 2. decides the build source (see above) and checks, on the target node, the
-   base image, the disk storage and the network bridge, and that each host's NAS mounts are mounted **with their `.nas`
+   base image, the disk storage, the network bridge and (for hosts with our own
+   certificates) the certificate network, and that each host's NAS mounts are mounted **with their `.nas`
    marker**, before asking for anything. Then it shows the plan and asks once.
 3. logs in to pass-cli and renders every selected
    host's `secrets/<host>/*.env.tmpl`, plus the shared `secrets/common/` ones
@@ -631,7 +634,8 @@ It names no domains or people, so it can live in the repo.
 
 **Hosts** tab, `u` (or `nixlxc update <host>`): backs the container up, switches
 it to the configuration in your checkout, committed or not, and adds mount points from
-`container.conf` that it lacks (that takes a restart). Data, secrets, size and network
+`container.conf` that it lacks (that takes a restart). If the Proxmox Console doesn't open a
+shell yet, it sets that too (no restart). Data, secrets, size and network
 are left alone. The container isn't stopped for it: NixOS restarts only the services
 that changed.
 
@@ -708,6 +712,24 @@ device needs that one.
 **Adding a service.** Give the host an address in `certs/settings.json`, set
 `site.https.port` in its `default.nix`, push, and do its step on the Certs tab.
 
+### Getting into a container without the tailnet
+
+- **The Console button in Proxmox** opens a root shell in the container. That shell starts
+  without NixOS's `PATH`, so even `ls` is "not found". Run this first:
+
+  ```sh
+  exec /run/current-system/sw/bin/bash -l
+  ```
+
+  If the screen stays blank, the container is from before nixlxc set this up. Update it
+  (**Hosts** tab, `u`), or run `pct set <vmid> --cmode shell` on its node. The setting needs
+  no restart.
+- **SSH on the local network:** `ssh admin@<LAN address>`, with your usual key. Port 22 is
+  open there. `lxc-info -n <vmid> -iH` on its node prints its addresses. This doesn't work
+  for `ca`, which has no SSH.
+- **From its node, as root:** `pct enter <vmid>`. If commands are "not found" there, the line
+  above fixes that too.
+
 ### Moving a container to another node
 
 Use Proxmox's own migration. Nothing in this repo needs re-running:
@@ -781,6 +803,7 @@ Tailscale keys aren't rotated: they're minted per join.
       # What: what the value is (no domains or names: the repo is public)
       # Get it: where to find it, or how to make it
       # gen: base64-32          (only if 32 random bytes are a valid value)
+      # gen: certs-tab          (only for a key the Certs tab makes)
       VAR={{ pass://PassCLI/<host>-<service>/VAR }}
 
 - [ ] If the unit isn't `<service>.service`, add it to `unitsForService` in `cli/ops.go`.

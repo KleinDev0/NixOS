@@ -5,6 +5,7 @@ package main
 
 import (
 	"bufio"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -245,6 +246,21 @@ func (r *Repo) NASApps() ([]string, error) {
 	return out, nil
 }
 
+// consoleMode: what Proxmox's Console button opens. "shell" is a root shell in
+// the container (lxc-attach). "console" shows a blank screen, and "tty" asks
+// for a login, which no user has a password for.
+const consoleMode = "shell"
+
+// needsConsoleMode: whether a container has another console mode, given its
+// config from pvesh. One that names none has Proxmox's default, tty.
+func needsConsoleMode(config []byte) (bool, error) {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(config, &raw); err != nil {
+		return false, fmt.Errorf("unexpected container config from pvesh: %w", err)
+	}
+	return jsonString(raw["cmode"]) != consoleMode, nil
+}
+
 // pctCreateArgs: the exact `pct create` arguments for a host, as the bash
 // deploy script built them.
 func pctCreateArgs(vmid, host string, c ContainerConf) []string {
@@ -272,7 +288,7 @@ func pctCreateArgs(vmid, host string, c ContainerConf) []string {
 		"--rootfs", c["STORAGE"] + ":" + c["DISK"],
 		"--net0", net,
 		"--onboot", c["ONBOOT"],
-		"--cmode", "console",
+		"--cmode", consoleMode,
 		"--dev0", "/dev/net/tun", // Tailscale
 	}
 	for i, k := range []string{"MP0", "MP1", "MP2", "MP3"} {

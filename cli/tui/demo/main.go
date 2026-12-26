@@ -38,6 +38,7 @@ func main() {
 		EntryNeedsLogin: *entryLogin,
 		Session:         state.Role(*session),
 		API:             *api,
+		CAKey:           true,
 	})
 	if err := tui.Run(b, tui.Options{Tab: t, ASCII: *ascii}); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)

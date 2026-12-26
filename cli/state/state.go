@@ -429,7 +429,10 @@ type FieldAudit struct {
 	What        string // what the value is
 	GetIt       string // where to get it
 	CanGenerate bool   // a random value is valid here
-	State       FieldState
+	// FromCertsTab: it has to match a certificate, so only the Certs tab can
+	// make it. SaveSecret refuses a value for it.
+	FromCertsTab bool
+	State        FieldState
 }
 
 // SecretWrite: store fields of one item. Fields not named keep their current

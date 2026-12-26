@@ -214,7 +214,7 @@ func promptValue(f Field, current string) (value, kind string, err error) {
 	if f.GetIt != "" {
 		fmt.Fprintf(os.Stderr, "    Get it: %s\n", f.GetIt)
 	}
-	if f.Gen != "" {
+	if f.CanGenerate() {
 		fmt.Fprintln(os.Stderr, "    Type :gen to have a random value generated for you (32 bytes, base64).")
 	}
 	if current != "" {
@@ -233,7 +233,7 @@ func promptValue(f Field, current string) (value, kind string, err error) {
 		case s == "":
 			fmt.Fprintln(os.Stderr, "  This one needs a value. Please enter it.")
 			continue
-		case s == ":gen" && f.Gen != "":
+		case s == ":gen" && f.CanGenerate():
 			v, err := generate(f.Gen)
 			return v, "generated", err
 		case s == ":gen":
@@ -258,7 +258,7 @@ func promptValue(f Field, current string) (value, kind string, err error) {
 
 func generate(kind string) (string, error) {
 	switch kind {
-	case "base64-32":
+	case genRandom:
 		b := make([]byte, 32)
 		if _, err := rand.Read(b); err != nil {
 			return "", err
@@ -270,7 +270,8 @@ func generate(kind string) (string, error) {
 }
 
 // writeItem: port of write_service. ask is the set of fields to prompt for;
-// every other field keeps its current value.
+// every other field keeps its current value. A field that only the Certs tab
+// can make is skipped with a message.
 func writeItem(p *PassSession, a *itemAudit, ask map[string]bool) error {
 	t := a.t
 	ref := t.Ref()
@@ -278,13 +279,28 @@ func writeItem(p *PassSession, a *itemAudit, ask map[string]bool) error {
 		logf("%s: skipped, fix the duplicates first", ref)
 		return nil
 	}
-	fmt.Fprintln(os.Stderr)
-	logf("%s: please enter the values below", ref)
+	asking := false
+	for _, f := range t.Fields {
+		switch {
+		case !ask[f.Name]:
+		case f.FromCertsTab():
+			logf("%s: %s is skipped. It has to match a certificate, so the Certs tab makes it: run nixlxc and press 5", ref, f.Name)
+		default:
+			asking = true
+		}
+	}
+	if !asking && len(a.need) > 0 {
+		return nil // storing the item again would not complete it
+	}
+	if asking {
+		fmt.Fprintln(os.Stderr)
+		logf("%s: please enter the values below", ref)
+	}
 	newVals := map[string]string{}
 	kinds := map[string]string{}
 	changed := false
 	for _, f := range t.Fields {
-		if ask[f.Name] {
+		if ask[f.Name] && !f.FromCertsTab() {
 			v, k, err := promptValue(f, a.current[f.Name])
 			if err != nil {
 				return err
@@ -304,7 +320,11 @@ func writeItem(p *PassSession, a *itemAudit, ask map[string]bool) error {
 	}
 	fmt.Fprintln(os.Stderr)
 	for _, f := range t.Fields {
-		fmt.Fprintf(os.Stderr, "    %-28s %s\n", f.Name, kinds[f.Name])
+		k := kinds[f.Name]
+		if newVals[f.Name] == "" {
+			k = "still missing"
+		}
+		fmt.Fprintf(os.Stderr, "    %-28s %s\n", f.Name, k)
 	}
 	q := "  Create " + ref + "?"
 	if a.oldID != "" {

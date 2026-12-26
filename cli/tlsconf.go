@@ -198,6 +198,46 @@ func nicOptions(s string) map[string]string {
 	return out
 }
 
+// noCertNetwork: the blocker for a host whose node lacks the certificate
+// network. The Certs tab makes that network; no setting leads to it.
+func noCertNetwork(host, node, bridge string) string {
+	return fmt.Sprintf("%s: %s doesn't have the certificate network (%s) yet. Create it on the Certs tab, step 1.", host, node, bridge)
+}
+
+// certPreflight: what a new container of the host needs from the Certs tab
+// first. hasOwn: the node has the bridge in the host's container.conf. ours:
+// that bridge is the certificate network, so its absence is covered here.
+func (r *Repo) certPreflight(ctx context.Context, cl *Cluster, node, host string, c ContainerConf, hasOwn bool) (blockers []string, ours bool, err error) {
+	s, err := r.tlsSettings()
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	nic, err := r.certNIC(host)
+	if err != nil {
+		return nil, false, err
+	}
+	ours = c["BRIDGE"] == s.Bridge
+	found := true
+	switch {
+	case ours:
+		found = hasOwn
+	case nic != "":
+		if found, err = hasBridge(ctx, cl, node, s.Bridge); err != nil {
+			return nil, ours, err
+		}
+	}
+	if !found {
+		blockers = append(blockers, noCertNetwork(host, node, s.Bridge))
+	}
+	if host == caHost && !r.tlsReady() {
+		blockers = append(blockers, host+": there is no root certificate yet. Make it on the Certs tab, step 2.")
+	}
+	return blockers, ours, nil
+}
+
 // hasBridge: whether the node has that bridge (an applied SDN network is one).
 func hasBridge(ctx context.Context, cl *Cluster, node, bridge string) (bool, error) {
 	out, err := cl.outputCtx(ctx, node, shjoin("bash", "-c", `[ ! -d "/sys/class/net/$1" ] || echo yes`, "nixlxc-bridge", bridge))

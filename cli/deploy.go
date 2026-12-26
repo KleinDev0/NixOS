@@ -124,11 +124,11 @@ cat >"$f" && pct push "$1" "$f" /root/nixos-configs.tar --perms 600`
 }
 
 // preflight: non-secret checks on the target node before anything is asked
-// or created: the storages, the network bridge, the base image, and the
-// host's NAS mounts (mounted from the right export, marker visible). Blockers
-// say what to fix. upload is the path the base image has to be uploaded to,
-// when it isn't on the node yet.
-func preflight(ctx context.Context, cl *Cluster, cfg *Config, node, host string, c ContainerConf) (blockers []string, upload string, err error) {
+// or created: the storages, the network bridges, the base image, the CA's
+// root certificate, and the host's NAS mounts (mounted from the right export,
+// marker visible). Blockers say what to fix. upload is the path the base image
+// has to be uploaded to, when it isn't on the node yet.
+func preflight(ctx context.Context, r *Repo, cl *Cluster, cfg *Config, node, host string, c ContainerConf) (blockers []string, upload string, err error) {
 	// pvesm path only says where a volume would be, not whether it is there.
 	script := `p=$(pvesm path "$1" 2>/dev/null) || p=
 case $p in /*) echo "path=$p"; [ ! -s "$p" ] || echo "present=yes" ;; esac
@@ -161,7 +161,12 @@ pvesm status --content rootdir 2>/dev/null | awk 'NR > 1 && $3 == "active" { pri
 	if len(stores) > 0 && !contains(stores, c["STORAGE"]) {
 		blockers = append(blockers, fmt.Sprintf("%s: %s has no active storage called %s that can hold container disks. Set STORAGE in %s to one it has: %s.", host, node, c["STORAGE"], conf, strings.Join(stores, ", ")))
 	}
-	if got["bridge"] != "yes" {
+	cert, ours, err := r.certPreflight(ctx, cl, node, host, c, got["bridge"] == "yes")
+	if err != nil {
+		return nil, "", err
+	}
+	blockers = append(blockers, cert...)
+	if got["bridge"] != "yes" && !ours {
 		blockers = append(blockers, fmt.Sprintf("%s: %s has no network bridge called %s. Set BRIDGE in %s to one it has.", host, node, c["BRIDGE"], conf))
 	}
 	nas, err := nasPreflight(ctx, cl, cfg, node, host, c)
@@ -466,7 +471,7 @@ func (b *backend) PlanDeploy(ctx context.Context, hosts []string, node string) (
 			return p, err
 		}
 		confs[h] = c
-		bl, upload, err := preflight(ctx, cl, cfg, node, h, c)
+		bl, upload, err := preflight(ctx, b.repo, cl, cfg, node, h, c)
 		if err != nil {
 			return p, err
 		}

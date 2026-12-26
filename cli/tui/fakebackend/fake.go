@@ -39,6 +39,9 @@ type Options struct {
 	API string
 	// TLSDone: how many steps of the certificates' setup are done.
 	TLSDone int
+	// CAKey adds the item with the CA's key, which only the Certs tab can
+	// make. It is missing until two steps of the setup are done.
+	CAKey bool
 }
 
 // The pretend API server's certificate, and an older one.
@@ -157,7 +160,7 @@ func New(o Options) *Fake {
 		"photos": state.Yes, "media": state.Yes, "music": state.Yes,
 		"documents": state.No, "nextcloud": state.Unknown, "backups": state.Yes,
 	}
-	f.items = auditData()
+	f.items = f.auditData()
 	return f
 }
 
@@ -613,7 +616,21 @@ func (f *Fake) NAS(ctx context.Context) (state.NASSnapshot, error) {
 
 // --- secrets ------------------------------------------------------------------
 
-func auditData() []state.ItemAudit {
+// auditData: every item, with the CA's key first when the options ask for it.
+func (f *Fake) auditData() []state.ItemAudit {
+	if !f.opts.CAKey {
+		return standardItems()
+	}
+	key := state.ItemAudit{Vault: "Homelab", Item: "ca-keys", Service: "ca-keys", Template: "secrets/ca/ca-keys.env", UsedBy: []string{"ca"}, State: state.ItemOK,
+		Fields: []state.FieldAudit{{Name: "CA_KEY", What: "The key the internal CA signs with.", GetIt: "nixlxc makes it: the Certs tab, step 2.", FromCertsTab: true, State: state.FieldOK}}}
+	if f.opts.TLSDone < 2 {
+		key.State, key.Fields[0].State = state.ItemMissing, state.FieldMissing
+		key.Issues = []string{"The item does not exist in the Homelab vault. The Certs tab makes it."}
+	}
+	return append([]state.ItemAudit{key}, standardItems()...)
+}
+
+func standardItems() []state.ItemAudit {
 	F := func(name, what, get string, gen bool, st state.FieldState) state.FieldAudit {
 		return state.FieldAudit{Name: name, What: what, GetIt: get, CanGenerate: gen, State: st}
 	}
@@ -657,7 +674,7 @@ func auditData() []state.ItemAudit {
 }
 
 func (f *Fake) SecretsInventory() ([]state.ItemAudit, error) {
-	items := auditData()
+	items := f.auditData()
 	for i := range items {
 		items[i].State = state.ItemUnchecked
 		items[i].Stale, items[i].Issues, items[i].Notes, items[i].DuplicateIDs = nil, nil, nil, nil

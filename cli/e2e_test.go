@@ -492,7 +492,7 @@ func TestE2E(t *testing.T) {
 		}
 		args := readFile(t, filepath.Join(e.stub, "created", "101.json"))
 		mustContain(t, args, `"--ostype","unmanaged","--unprivileged","1","--features","nesting=1"`,
-			`"--net0","name=eth0,bridge=vmbr0,ip=dhcp"`, `"--cmode","console","--dev0","/dev/net/tun"`,
+			`"--net0","name=eth0,bridge=vmbr0,ip=dhcp"`, `"--cmode","shell","--dev0","/dev/net/tun"`,
 			`"--mp0","/mnt/nas/navidrome,mp=/srv/music,ro=1,shared=1"`, `"--rootfs","local-lvm:8"`)
 		rev := strings.TrimSpace(run(t, e.repo, "git", "rev-parse", "HEAD"))
 		if got := readFile(t, filepath.Join(e.stub, "ctfs", "101", "rebuilt-from")); got != "github:KleinDev0/NixOS/"+rev+"#music" {
@@ -783,15 +783,34 @@ func TestE2E(t *testing.T) {
 		e.afterRun(s)
 	})
 
+	t.Run("the CA's key is left to the Certs tab", func(t *testing.T) {
+		e.t = t
+		for _, mode := range [][]string{{"fix", "ca"}, {"update", "ca", "step-ca-keys"}} {
+			s := e.start(nil, append([]string{"secrets"}, mode...)...)
+			s.expect("(hidden):")
+			s.sendHidden(e2eEditor)
+			s.expect("INTERMEDIATE_KEY_B64 is skipped.")
+			if c := s.wait(); c != 0 {
+				t.Fatalf("%v: exit %d\n%s", mode, c, s.output())
+			}
+			if strings.Contains(s.output(), "INTERMEDIATE_KEY_B64 (hidden)") {
+				t.Errorf("%v: asked for it", mode)
+			}
+			e.afterRun(s)
+		}
+	})
+
 	t.Run("update music: adds the mount it lacks, restarts, rebuilds", func(t *testing.T) {
 		e.t = t
 		created := filepath.Join(e.stub, "created", "101.json")
 		orig := readFile(t, created)
-		writeFile(t, created, strings.Replace(orig, "\"--mp0\"", "\"--was-mp0\"", 1))
+		// It was also made with the console mode that shows a blank screen.
+		writeFile(t, created, strings.NewReplacer(`"--mp0"`, `"--was-mp0"`, `"--cmode","shell"`, `"--cmode","console"`).Replace(orig))
 		os.Remove(filepath.Join(e.stub, "ctfs", "101", "rebuilt-from"))
 		s := e.start([]string{"STUB_PUBLIC=1"}, "update", "music")
 		s.expect("Back up the container")
 		s.expect("Add the mount /mnt/nas/navidrome")
+		s.expect("Make the Proxmox Console open a shell")
 		s.expect("Restart the container")
 		s.expect("Update music? [y/N]")
 		s.send("y")
@@ -800,6 +819,7 @@ func TestE2E(t *testing.T) {
 		}
 		mustContain(t, s.output(), "music is up to date")
 		mustContain(t, readFile(t, created), `"--mp0","/mnt/nas/navidrome,mp=/srv/music,ro=1,shared=1"`)
+		mustContain(t, readFile(t, created), `"--cmode","shell"`)
 		mustContain(t, readFile(t, filepath.Join(e.stub, "reboots.log")), "101")
 		mustContain(t, readFile(t, filepath.Join(e.stub, "vzdump.log")), `["101","--storage","local","--mode","snapshot"`)
 		if got := strings.TrimSpace(readFile(t, filepath.Join(e.stub, "freed.log"))); got != `"local:backup/1"` {
@@ -814,6 +834,9 @@ func TestE2E(t *testing.T) {
 		s.wait()
 		if strings.Contains(s.output(), "Restart the container") {
 			t.Error("planned a restart with nothing to add")
+		}
+		if strings.Contains(s.output(), "Proxmox Console") {
+			t.Error("planned to set a console mode it has")
 		}
 		e.afterRun(s)
 	})
