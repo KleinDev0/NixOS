@@ -23,6 +23,8 @@ type Options struct {
 	Delay float64
 	// FirstRun: there is no settings file yet.
 	FirstRun bool
+	// PassCLILogin: pass-cli itself is logged in on the computer.
+	PassCLILogin bool
 	// EntryNeedsLogin: reading the cluster needs a login to the entry node
 	// until Connect("") has been called.
 	EntryNeedsLogin bool
@@ -690,6 +692,8 @@ func (f *Fake) Session() state.Role {
 	defer f.mu.Unlock()
 	return f.session
 }
+
+func (f *Fake) PassCLILogin() bool { return f.opts.PassCLILogin }
 
 func (f *Fake) TokenHelp(r state.Role) string {
 	scope := "read the items in the Homelab vault"

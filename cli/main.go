@@ -116,10 +116,11 @@ func (a *App) cluster() (*Cluster, error) {
 }
 
 func main() {
-	os.Exit(realMain(os.Args[1:]))
+	os.Exit(realMain(func() error { return dispatch(os.Args[1:]) }))
 }
 
-func realMain(args []string) int {
+// realMain runs the command and cleans up after it, however it ends.
+func realMain(run func() error) int {
 	setupRuntime()
 	defer func() {
 		if r := recover(); r != nil {
@@ -127,7 +128,7 @@ func realMain(args []string) int {
 			panic(r)
 		}
 	}()
-	err := dispatch(args)
+	err := run()
 	if signalled() {
 		// The signal handler is cleaning up and sets the exit status.
 		select {}
@@ -164,6 +165,7 @@ func dispatch(args []string) error {
 	if err != nil {
 		return err
 	}
+	cleanLeftovers()
 	a := &App{repo: repo, b: newLineBackend(repo)}
 	if len(args) == 0 {
 		if !dashboardPossible() {

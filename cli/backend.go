@@ -593,6 +593,8 @@ func (b *backend) Session() state.Role {
 	return b.role
 }
 
+func (b *backend) PassCLILogin() bool { return passCLILogin() }
+
 // TokenHelp: the line-mode help, without its two-space margin (the UI
 // draws its own).
 func (b *backend) TokenHelp(r state.Role) string {
@@ -745,7 +747,7 @@ func (b *backend) sessionEnded(p *PassSession, err error) error {
 	if err == nil || p == nil || errors.Is(err, state.ErrCancelled) {
 		return err
 	}
-	if runCmd("pass-cli", []string{"info"}, cmdOpts{env: p.env(), stdout: io.Discard, stderr: io.Discard}) == nil {
+	if p.cmd([]string{"info"}, cmdOpts{stdout: io.Discard, stderr: io.Discard}) == nil {
 		return err
 	}
 	b.mu.Lock()

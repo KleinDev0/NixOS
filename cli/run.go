@@ -32,9 +32,11 @@ type cleanupFunc struct {
 
 var rt struct {
 	mu        sync.Mutex
-	dir       string // private 0700 dir on tmpfs, created on first use
+	dir       string   // private 0700 dir on tmpfs, created on first use
+	lock      *os.File // held in dir until the process ends, see leftovers.go
 	cleanups  []cleanupFunc
 	nextID    int
+	early     sync.WaitGroup // cleanups running before the exit
 	exiting   bool
 	termFd    int
 	termState *term.State
@@ -62,6 +64,28 @@ func ramBacked(dir string) bool {
 	return syscall.Access(dir, 0x2|0x1) == nil // W_OK|X_OK
 }
 
+// shmDir: where private directories go without a usable $XDG_RUNTIME_DIR. A
+// variable so that tests never see the real one.
+var shmDir = "/dev/shm"
+
+// runtimeBases: the RAM-backed directories private directories may be in,
+// best first.
+func runtimeBases() []string {
+	var out []string
+	for _, d := range []string{os.Getenv("XDG_RUNTIME_DIR"), shmDir} {
+		if ramBacked(d) && !contains(out, d) {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+func isExiting() bool {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	return rt.exiting
+}
+
 // privateDir returns the run's private directory (0700) on a RAM-backed
 // filesystem: $XDG_RUNTIME_DIR if it is one, else /dev/shm. Everything secret
 // that touches a file lives below it, and it is removed on every exit path.
@@ -71,15 +95,15 @@ func privateDir() (string, error) {
 	if rt.dir != "" {
 		return rt.dir, nil
 	}
-	base := os.Getenv("XDG_RUNTIME_DIR")
-	if !ramBacked(base) {
-		base = "/dev/shm"
+	if rt.exiting {
+		return "", errCancelled // nothing would remove it any more
 	}
-	if !ramBacked(base) {
+	bases := runtimeBases()
+	if len(bases) == 0 {
 		return "", errors.New("no RAM-backed directory for secrets: neither $XDG_RUNTIME_DIR nor /dev/shm is a writable tmpfs")
 	}
 	old := syscall.Umask(0o077)
-	d, err := os.MkdirTemp(base, "nixlxc.")
+	d, err := os.MkdirTemp(bases[0], privatePrefix)
 	syscall.Umask(old)
 	if err != nil {
 		return "", fmt.Errorf("creating a private temp dir: %w", err)
@@ -87,6 +111,10 @@ func privateDir() (string, error) {
 	if err := os.Chmod(d, 0o700); err != nil {
 		os.RemoveAll(d)
 		return "", err
+	}
+	if rt.lock, err = lockPrivateDir(d); err != nil {
+		os.RemoveAll(d)
+		return "", fmt.Errorf("locking the private temp dir: %w", err)
 	}
 	rt.dir = d
 	return d, nil
@@ -109,6 +137,10 @@ func privateSubdir(prefix string) (string, error) {
 // returns a function that runs it now and unregisters it.
 func addCleanup(fn func()) (runNow func()) {
 	rt.mu.Lock()
+	if rt.exiting {
+		rt.mu.Unlock()
+		select {} // too late to clean up after anything new
+	}
 	rt.nextID++
 	id := rt.nextID
 	rt.cleanups = append(rt.cleanups, cleanupFunc{id, fn})
@@ -121,11 +153,13 @@ func addCleanup(fn func()) (runNow func()) {
 			if c.id == id {
 				rt.cleanups = append(rt.cleanups[:i], rt.cleanups[i+1:]...)
 				found = true
+				rt.early.Add(1)
 				break
 			}
 		}
 		rt.mu.Unlock()
 		if found {
+			defer rt.early.Done()
 			once.Do(fn)
 		}
 	}
@@ -150,11 +184,19 @@ func runCleanups() {
 				c.fn()
 			}()
 		}
+		rt.early.Wait() // a logout the user asked for just before quitting
+		var rmErr error
 		if dir != "" {
-			os.RemoveAll(dir)
+			rmErr = removePrivateDir(dir)
 		}
 		if rt.termState != nil {
 			_ = term.Restore(rt.termFd, rt.termState)
+		}
+		if rmErr != nil {
+			fmt.Fprintf(os.Stderr, "nixlxc could not remove its temporary files (%v). Delete %s yourself.\n", rmErr, dir)
+		}
+		if logoutFailed.Load() {
+			fmt.Fprintln(os.Stderr, logoutFailedNote)
 		}
 	})
 }
@@ -175,6 +217,9 @@ func setupRuntime() {
 			rt.termFd, rt.termState = fd, st
 		}
 	}
+	// A closed output (nixlxc status | head) is a failed write, not the end
+	// of the process: its cleanups still have to run.
+	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	go func() {
@@ -261,10 +306,7 @@ func scrubbedEnv() []string {
 // runCmd runs a program (never through a shell). Values passed in args are
 // visible to every local user via ps, so callers never put secrets there.
 func runCmd(name string, args []string, o cmdOpts) error {
-	rt.mu.Lock()
-	exiting := rt.exiting
-	rt.mu.Unlock()
-	if exiting && !o.atExit {
+	if !o.atExit && isExiting() {
 		select {} // the signal handler is about to exit the process
 	}
 	ctx := o.ctx
@@ -295,8 +337,9 @@ func runCmd(name string, args []string, o cmdOpts) error {
 		c.Stderr = stderr
 	}
 	// Under a full-screen UI, children get no controlling terminal: nothing
-	// can open /dev/tty to prompt or draw over the screen.
-	if uiOwnsTerminal() {
+	// can open /dev/tty to prompt or draw over the screen. Nor do cleanup
+	// steps: a second Ctrl-C must not cut a logout short.
+	if uiOwnsTerminal() || o.atExit {
 		c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 		if ctx != nil {
 			// Cancelling stops the child's whole process group (it leads

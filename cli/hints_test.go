@@ -214,7 +214,7 @@ esac
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := storeKey(&PassSession{dir: dir, work: t.TempDir()}, caKeyTemplate(t), k.intKey); err != nil {
+	if err := storeKey(&PassSession{dir: dir, work: t.TempDir(), ctx: context.Background()}, caKeyTemplate(t), k.intKey); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(filepath.Join(dir, "item"))

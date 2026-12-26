@@ -276,7 +276,6 @@ func setupEnv(t *testing.T) *env {
 	}
 	work := t.TempDir()
 	e := &env{t: t, bin: filepath.Join(work, "nixlxc"), repo: filepath.Join(work, "repo"), stub: filepath.Join(work, "stub")}
-	run(t, ".", "go", "build", "-o", e.bin, ".")
 	binDir := filepath.Join(work, "bin")
 	run(t, ".", "go", "build", "-o", filepath.Join(binDir, "stub"), "./testdata/stub")
 	for _, n := range []string{"ssh", "pct", "pvesh", "pvesm", "vzdump", "nix", "nix-store", "pass-cli", "hostname", "mountpoint", "systemd-escape", "systemctl", "mount.nfs", "git", "findmnt", "touch", "showmount"} {
@@ -287,16 +286,14 @@ func setupEnv(t *testing.T) *env {
 	realGit, _ := exec.LookPath("git")
 
 	// RAM-backed base for nixlxc's private dir, so we can check it's emptied.
-	base := os.Getenv("XDG_RUNTIME_DIR")
-	if !ramBacked(base) {
-		base = "/dev/shm"
-	}
-	rb, err := os.MkdirTemp(base, "nixlxc-e2e.")
+	// It stands in for /dev/shm as well.
+	rb, err := os.MkdirTemp(shmDir, "e2e.")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.RemoveAll(rb) })
 	e.runBase = rb
+	run(t, ".", "go", "build", "-ldflags", "-X main.shmDir="+rb, "-o", e.bin, ".")
 
 	// Fixture repo: the real hosts/ and secrets/, committed and pushed to a
 	// local bare "origin".
@@ -1241,7 +1238,7 @@ func TestE2E(t *testing.T) {
 			t.Fatal("the token reached the terminal")
 		}
 		// The session exists while the dashboard runs ...
-		if sess, _ := filepath.Glob(filepath.Join(e.runBase, "nixlxc.*", "pass-session.*", "session")); len(sess) != 1 {
+		if sess, _ := filepath.Glob(filepath.Join(e.runBase, "nixlxc.*", "pass-session.*", "session.json")); len(sess) != 1 {
 			t.Errorf("pass-cli session files while running: %v", sess)
 		}
 		s.quitUI()

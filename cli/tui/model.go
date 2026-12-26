@@ -705,7 +705,7 @@ func (m *model) withRole(role state.Role, why string, then func(*model) tea.Cmd)
 	if roleRank(m.b.Session()) >= roleRank(role) {
 		return then(m)
 	}
-	m.pushModal(&loginModal{role: role, why: why, then: then})
+	m.pushModal(&loginModal{role: role, why: why, then: then, passCLI: m.b.PassCLILogin()})
 	return nil
 }
 

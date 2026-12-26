@@ -162,12 +162,16 @@ func usedByText(it *state.ItemAudit) string {
 
 func (t *secretsTab) view(m *model, w, h int) []string {
 	th := m.th
-	var out []string
+	sess := m.b.Session()
+	login := th.mark(lvUnknown, "Proton Pass: not logged in", 0)
+	if sess != state.NoRole {
+		login = th.mark(lvGood, "Proton Pass: logged in as "+string(sess), 0)
+	}
+	out := []string{th.trunc(login, w)}
 	if m.itemsErr != nil {
-		return wrapIndent(th.glyph(lvBad, 0)+" ", "The secret templates could not be read: "+errText(m.itemsErr), w)
+		return append(out, wrapIndent(th.glyph(lvBad, 0)+" ", "The secret templates could not be read: "+errText(m.itemsErr), w)...)
 	}
 	// What state the check is in.
-	sess := m.b.Session()
 	switch {
 	case m.audit.loading:
 		out = append(out, th.mark(lvBusy, "Checking every item in Proton Pass.", m.frame))
@@ -197,11 +201,6 @@ func (t *secretsTab) view(m *model, w, h int) []string {
 			th.mark(lvGood, fmt.Sprintf("%d present", ok), 0) + "   " +
 			th.mark(lvBad, fmt.Sprintf("%d missing", miss), 0) + "   " +
 			th.mark(lvWarn, fmt.Sprintf("%d %s attention", attn, plural(attn, "needs", "need")), 0)
-		if sess != state.NoRole {
-			if note := th.dim.Render("   (logged in as " + string(sess) + ")"); width(s+note) <= w {
-				s += note
-			}
-		}
 		out = append(out, th.trunc(s, w))
 	}
 	out = append(out, "")

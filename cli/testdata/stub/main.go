@@ -661,9 +661,13 @@ func pass(args []string) int {
 	if sd == "" || os.Getenv("PROTON_PASS_KEY_PROVIDER") != "fs" {
 		return die("pass-cli without PROTON_PASS_SESSION_DIR / KEY_PROVIDER=fs")
 	}
-	sess := filepath.Join(sd, "session")
+	sess := filepath.Join(sd, "session.json")
 	if len(args) == 0 {
 		return die("pass-cli: no command")
+	}
+	if args[0] == os.Getenv("STUB_PASS_SLOW") {
+		os.WriteFile(filepath.Join(dir, "slow"), nil, 0o600)
+		time.Sleep(5 * time.Second)
 	}
 	if args[0] == "login" {
 		role := ""
@@ -686,6 +690,10 @@ func pass(args []string) int {
 		return die("token present in the environment of pass-cli %s", args[0])
 	}
 	if args[0] == "logout" {
+		if os.Getenv("STUB_LOGOUT_FAILS") == "1" {
+			fmt.Fprintln(os.Stderr, "Error logging out")
+			return 1
+		}
 		os.Remove(sess)
 		return 0
 	}

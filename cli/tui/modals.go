@@ -423,6 +423,7 @@ type loginModal struct {
 	role    state.Role // what is needed; the browser login can do everything
 	why     string
 	then    func(*model) tea.Cmd
+	passCLI bool // pass-cli has a login of its own
 	waiting bool
 	err     string
 }
@@ -492,8 +493,13 @@ func (l *loginModal) view(m *model, w int) (string, []string, []hint) {
 		out = append(out, wrapIndent(fmt.Sprintf("  %d. ", i+1), s, w)...)
 	}
 	out = append(out, "")
-	for _, s := range wrapLines("This login can read and change your whole Proton Pass account. nixlxc uses it only for the items on the Secrets tab and logs out when it quits. To limit it to one vault, press t.", w) {
+	for _, s := range wrapLines("This login can read and change your whole Proton Pass account. nixlxc uses it only for the items on the Secrets tab. To limit it to one vault, press t.", w) {
 		out = append(out, th.dim.Render(s))
+	}
+	out = append(out, wrapLines("You stay logged in until you close nixlxc, or press l on the Secrets tab. nixlxc then logs out.", w)...)
+	if l.passCLI {
+		out = append(out, "")
+		out = append(out, wrapIndent(th.glyph(lvWarn, 0)+" ", "pass-cli itself is also logged in on this computer, but nixlxc doesn't use that login, and `pass-cli logout` ends it.", w)...)
 	}
 	switch {
 	case l.waiting:

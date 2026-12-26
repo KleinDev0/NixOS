@@ -514,6 +514,37 @@ func TestBrowserLoginThenSave(t *testing.T) {
 	h.contains("SECRET_KEY is saved in Proton Pass. 2 still missing")
 }
 
+// The login window says how long the login lasts, and speaks of pass-cli's
+// own login only when there is one.
+func TestLoginWindow(t *testing.T) {
+	for _, own := range []bool{false, true} {
+		h := newHarness(t, fakebackend.Options{PassCLILogin: own}, 80, 24, Options{Tab: TabSecrets})
+		h.press("c")
+		h.contains("until you close nixlxc, or press l on the")
+		if own {
+			h.contains("pass-cli itself is also logged in on this computer", "pass-cli logout")
+		} else {
+			h.lacks("pass-cli itself")
+		}
+		h.b.LoginErr = errors.New("pass-cli login did not finish (exit status 1)")
+		h.press("enter")
+		h.contains("Not logged in: pass-cli login did not finish", "log in with the browser")
+		h.checkGeometry()
+	}
+}
+
+// The Secrets tab says whether it is logged in, whatever the check is doing.
+func TestSecretsTabShowsLogin(t *testing.T) {
+	h := newHarness(t, fakebackend.Options{}, 80, 24, Options{Tab: TabSecrets})
+	h.contains("Proton Pass: not logged in")
+	h.press("c", "enter")
+	h.contains("Proton Pass: logged in as editor", "Checked 12 fields")
+	h.m.audit.err = errors.New("offline")
+	h.contains("Proton Pass: logged in as editor", "The check failed")
+	h.press("l")
+	h.contains("Proton Pass: not logged in")
+}
+
 // Write access comes before typing: with a read-only session, no value is
 // asked for until there is a login that can store it.
 func TestWriteLoginBeforeTyping(t *testing.T) {

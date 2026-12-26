@@ -210,8 +210,22 @@ command line, an environment variable, a log or the repo.
 
 `nix develop` provides it (`proton-pass-cli` from the same stable nixpkgs). You
 don't run it yourself: nixlxc does, in a session that lives only in a private
-directory on tmpfs (`$XDG_RUNTIME_DIR` or `/dev/shm`), and is logged out and wiped
-on exit, including Ctrl-C.
+directory on tmpfs (`$XDG_RUNTIME_DIR` or `/dev/shm`).
+
+**One login per run.** Each run of nixlxc asks for its own login, and no other run
+uses it. It lasts until you close nixlxc, or press `l` on the Secrets tab. nixlxc
+then logs out and deletes the session's files, also after Ctrl-C, a closed terminal
+or an internal error. If it was killed or the computer crashed, the next start does
+this in the background. A nixlxc that is still running is never touched.
+
+A logout gets at most 10 seconds. If it fails, for example because you are offline,
+the files are deleted all the same, but Proton may still list the session. nixlxc
+tells you so when it closes. End it at account.proton.me, under **Settings > All
+settings > Security and privacy > Session management**.
+
+If you ever run `pass-cli login` yourself, that is a separate login. It stays on this
+computer until you run `pass-cli logout`. nixlxc doesn't use it and doesn't end it,
+but its login window tells you when there is one.
 
 ### Log in to Proton Pass
 
@@ -227,10 +241,12 @@ The vault is called `PassCLI`. Create it once in the Proton Pass app, or with
 **Access tokens, the narrower alternative.** The browser login can reach your
 whole Proton Pass account while nixlxc runs. A token reaches only the vault you
 grant it, and a viewer token can only read. Press `t` on the login box to use one
-(in line mode, paste it at the login prompt). Create them logged in to pass-cli as
-yourself:
+(in line mode, paste it at the login prompt). To create them, log in to pass-cli as
+yourself, and log out again afterwards:
 
 ```sh
+pass-cli login
+
 # Read-only: enough to check secrets, deploy and rotate
 pass-cli pat create --name proxmox-deploy --expiration 3m
 pass-cli pat access grant --personal-access-token-name proxmox-deploy \
@@ -240,6 +256,9 @@ pass-cli pat access grant --personal-access-token-name proxmox-deploy \
 pass-cli pat create --name secrets-editor --expiration 1h
 pass-cli pat access grant --personal-access-token-name secrets-editor \
   --vault-name PassCLI --role editor
+
+# Without this, pass-cli stays logged in on this computer
+pass-cli logout
 ```
 
 Each token is shown **once**. Store the deploy token in a *different* vault (not
@@ -257,7 +276,8 @@ Until you log in, everything is marked "not checked". Press `c` to log in,
 and every field gets its state:
 
 ```
-Checked 7 fields: ✓ 6 present   ✗ 1 missing   ! 0 need attention   (logged in as editor)
+✓ Proton Pass: logged in as editor
+Checked 7 fields: ✓ 6 present   ✗ 1 missing   ! 0 need attention
   Item and field                State                    Used by
   admin-ssh                     ✓ its field is present   every host
      ADMIN_SSH_KEY              ✓ present

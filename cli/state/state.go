@@ -543,6 +543,9 @@ type Backend interface {
 	// Local, no session needed.
 	SecretsInventory() ([]ItemAudit, error)
 	Session() Role
+	// PassCLILogin: pass-cli itself is logged in on this computer, outside
+	// nixlxc, which never uses that login.
+	PassCLILogin() bool
 	// TokenHelp: how to get a token with that role (several lines).
 	TokenHelp(Role) string
 	// LoginWeb logs in with the browser, through the Frontend's terminal, and

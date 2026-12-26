@@ -402,6 +402,13 @@ func TestTokenHelp(t *testing.T) {
 	if !strings.Contains(e, "--name secrets-editor --expiration 1h") || !strings.Contains(e, "--role editor") || !strings.Contains(e, "EDITOR role") {
 		t.Errorf("editor help:\n%s", e)
 	}
+	// Making a token takes a login of pass-cli's own, which has to end too.
+	for _, h := range []string{v, e} {
+		in, create, out := strings.Index(h, "    pass-cli login\n"), strings.Index(h, "pat create"), strings.Index(h, "    pass-cli logout\n")
+		if in < 0 || create < in || out < create {
+			t.Errorf("want log in, create, log out:\n%s", h)
+		}
+	}
 }
 
 func TestHostFromURL(t *testing.T) {

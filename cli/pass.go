@@ -18,7 +18,10 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
+	"time"
 )
 
 const passVault = "PassCLI" // the vault the templates reference
@@ -27,6 +30,62 @@ type PassSession struct {
 	dir   string // pass-cli session dir
 	work  string // stripped templates, one-off reads
 	close func()
+
+	// Closing cancels ctx, which stops the session's pass-cli commands, and
+	// waits for them: one that went on could store a login in a directory
+	// that is already gone.
+	ctx      context.Context
+	busy     sync.RWMutex // read-locked while a pass-cli command runs
+	loggedIn atomic.Bool
+}
+
+// logoutLimit bounds a logout, so quitting never hangs.
+var logoutLimit = 10 * time.Second
+
+// logoutFailed: a login was removed here, but maybe not at Proton.
+var logoutFailed atomic.Bool
+
+// The menu is from proton.me/support/log-out-all-other-sessions.
+const logoutFailedNote = `nixlxc removed its Proton Pass login from this computer, but logging out at Proton
+did not succeed, so Proton may still list the session. To end it, log in at
+account.proton.me, open Settings > All settings > Security and privacy >
+Session management, and revoke it there.`
+
+// hasLogin: a pass-cli session directory holds a login. The file is never read.
+func hasLogin(dir string) bool {
+	_, err := os.Lstat(filepath.Join(dir, "session.json"))
+	return err == nil
+}
+
+// passCLILogin: pass-cli itself is logged in on this computer, in its own
+// session directory, which nixlxc never uses.
+func passCLILogin() bool {
+	dir := os.Getenv("PROTON_PASS_SESSION_DIR")
+	if dir == "" {
+		data := os.Getenv("XDG_DATA_HOME")
+		if !filepath.IsAbs(data) {
+			home, err := os.UserHomeDir()
+			if err != nil {
+				return false
+			}
+			data = filepath.Join(home, ".local", "share")
+		}
+		dir = filepath.Join(data, "proton-pass-cli", ".session")
+	}
+	return hasLogin(dir)
+}
+
+// endPassSession logs out the session in dir and removes it, also when the
+// logout fails. pass-cli's own 'logout --force' would only do the latter.
+func endPassSession(dir string, loggedIn bool) {
+	loggedIn = loggedIn || hasLogin(dir)
+	ctx, cancel := context.WithTimeout(context.Background(), logoutLimit)
+	defer cancel()
+	err := runCmd("pass-cli", []string{"logout"}, cmdOpts{ctx: ctx, env: passEnv(dir), stdout: io.Discard, stderr: io.Discard, atExit: true})
+	if err != nil && loggedIn {
+		logoutFailed.Store(true)
+	}
+	os.RemoveAll(dir)
 }
 
 // webLoginHelp: what logging in with the browser does.
@@ -34,8 +93,13 @@ const webLoginHelp = `Open the link pass-cli prints and log in to Proton. If it 
 password, type it in this terminal.
 
 This login can read and change everything in your Proton Pass account, not only
-the '` + passVault + `' vault. nixlxc uses it only for the items its templates name, and
-logs out when it exits.`
+the '` + passVault + `' vault. nixlxc uses it only for the items its templates name.
+
+You stay logged in until this command is done. nixlxc then logs out.`
+
+// passCLILoginNote: shown before a login when passCLILogin.
+const passCLILoginNote = `pass-cli itself is also logged in on this computer, but nixlxc doesn't use that
+login, and 'pass-cli logout' ends it.`
 
 // tokenHelp: how to get a token with that role, shown right before the
 // token is asked for. Commands from the pass-cli docs ("pat create", "pat
@@ -52,12 +116,16 @@ func tokenHelp(role string) string {
   Already have one? Paste it below (it starts with "pst_"). Tokens are shown only
   once, when they are created.
 
-  No token yet, or it expired? In another terminal, logged in to pass-cli as
-  yourself (pass-cli login):
+  No token yet, or it expired? In another terminal, log in to pass-cli
+  as yourself, create the token, and log out again:
 
+    pass-cli login
     pass-cli pat create --name %s --expiration %s
     pass-cli pat access grant --personal-access-token-name %s \
       --vault-name %s --role %s
+    pass-cli logout
+
+  Without that logout, pass-cli stays logged in on this computer.
 
   Expiry options: 1h 1d 1w 1m 3m 6m 1y. To extend an existing token:
   pass-cli pat renew --help (the old token value stops working).
@@ -65,10 +133,11 @@ func tokenHelp(role string) string {
 `, passVault, strings.ToUpper(role), use, name, expiry, name, passVault, role)
 }
 
-func (p *PassSession) env() []string {
+// passEnv: the environment for pass-cli with its session in dir.
+func passEnv(dir string) []string {
 	return append(scrubbedEnv(),
 		"PROTON_PASS_KEY_PROVIDER=fs",
-		"PROTON_PASS_SESSION_DIR="+p.dir,
+		"PROTON_PASS_SESSION_DIR="+dir,
 	)
 }
 
@@ -82,7 +151,11 @@ func passLogin(role string) (p *PassSession, web bool, err error) {
 	if !isTerminal() {
 		return nil, false, errors.New("needs an interactive terminal for the Proton Pass login")
 	}
-	fmt.Fprintf(os.Stderr, "\n  Proton Pass login. Press Enter to log in with your browser.\n\n%s\n%s", indent(webLoginHelp, "  "), tokenHelp(role))
+	help := webLoginHelp
+	if passCLILogin() {
+		help += "\n\n" + passCLILoginNote
+	}
+	fmt.Fprintf(os.Stderr, "\n  Proton Pass login. Press Enter to log in with your browser.\n\n%s\n%s", indent(help, "  "), tokenHelp(role))
 	tok, err := readHidden(fmt.Sprintf("  Press Enter for the browser login, or paste an access token, %s role (hidden): ", role))
 	if err != nil {
 		return nil, false, err
@@ -99,7 +172,7 @@ func passLogin(role string) (p *PassSession, web bool, err error) {
 // newPassSession: the private directories of a session that is not logged in
 // yet.
 func newPassSession() (*PassSession, error) {
-	sessDir, err := privateSubdir("pass-session.")
+	sessDir, err := privateSubdir(sessionPrefix)
 	if err != nil {
 		return nil, err
 	}
@@ -108,13 +181,13 @@ func newPassSession() (*PassSession, error) {
 		os.RemoveAll(sessDir)
 		return nil, err
 	}
-	p := &PassSession{dir: sessDir, work: work}
+	ctx, stop := context.WithCancel(context.Background())
+	p := &PassSession{dir: sessDir, work: work, ctx: ctx}
 	p.close = addCleanup(func() {
-		q := cmdOpts{env: p.env(), stdout: io.Discard, stderr: io.Discard, atExit: true}
-		if runCmd("pass-cli", []string{"logout"}, q) != nil {
-			_ = runCmd("pass-cli", []string{"logout", "--force"}, q)
-		}
-		os.RemoveAll(sessDir)
+		stop()
+		p.busy.Lock()
+		defer p.busy.Unlock()
+		endPassSession(sessDir, p.loggedIn.Load())
 		os.RemoveAll(work)
 	})
 	return p, nil
@@ -131,19 +204,49 @@ func passLoginWeb(run func(*exec.Cmd) error) (*PassSession, error) {
 	if err != nil {
 		return nil, err
 	}
-	c := exec.Command("pass-cli", "login")
-	c.Env = p.env()
+	c := exec.CommandContext(p.ctx, "pass-cli", "login")
+	c.Env = passEnv(p.dir)
+	p.busy.RLock()
+	ended := sync.OnceFunc(p.busy.RUnlock)
+	c.Cancel = func() error {
+		defer ended()
+		err := c.Process.Kill()
+		waitExit(c.Process.Pid)
+		return err
+	}
 	terminalLent.Store(true)
 	err = run(c)
 	terminalLent.Store(false)
+	if errors.Is(err, errCancelled) {
+		// The UI stopped and may have left pass-cli running. Closing the
+		// session then ends it, which Cancel reports; if it never started,
+		// nothing does.
+		time.AfterFunc(2*time.Second, ended)
+	} else {
+		ended()
+	}
 	if err != nil {
+		stopped := p.ctx.Err() != nil
 		p.Close()
-		if errors.Is(err, errCancelled) || interrupted(err) {
+		if stopped || errors.Is(err, errCancelled) || interrupted(err) {
 			return nil, errCancelled
 		}
 		return nil, fmt.Errorf("pass-cli login did not finish (%v)", err)
 	}
+	p.loggedIn.Store(true)
 	return p, p.check(nil)
+}
+
+// waitExit waits until the child has ended, and leaves its exit status to
+// whoever waits for it.
+func waitExit(pid int) {
+	const pPID, wEXITED, wNOWAIT = 1, 0x4, 0x1000000
+	for {
+		_, _, e := syscall.Syscall6(syscall.SYS_WAITID, pPID, uintptr(pid), 0, wEXITED|wNOWAIT, 0, 0)
+		if e != syscall.EINTR {
+			return
+		}
+	}
 }
 
 // interrupted: the child was stopped with Ctrl-C.
@@ -158,7 +261,7 @@ func interrupted(err error) bool {
 
 // check: the new session works. It is closed when it doesn't.
 func (p *PassSession) check(ctx context.Context) error {
-	if err := runCmd("pass-cli", []string{"info"}, cmdOpts{ctx: ctx, env: p.env(), stdout: io.Discard, stderr: io.Discard}); err != nil {
+	if err := p.cmd([]string{"info"}, cmdOpts{ctx: ctx, stdout: io.Discard, stderr: io.Discard}); err != nil {
 		p.Close()
 		return errors.New("pass-cli session check (pass-cli info) failed")
 	}
@@ -178,9 +281,9 @@ func passLoginToken(ctx context.Context, role string, tok []byte) (*PassSession,
 	if err != nil {
 		return nil, err
 	}
-	env := append(p.env(), "PROTON_PASS_PERSONAL_ACCESS_TOKEN="+string(bytes.TrimSpace(tok)))
+	env := append(passEnv(p.dir), "PROTON_PASS_PERSONAL_ACCESS_TOKEN="+string(bytes.TrimSpace(tok)))
 	logf("logging in to Proton Pass")
-	err = runCmd("pass-cli", []string{"login"}, cmdOpts{ctx: ctx, env: env, stdout: io.Discard, stderr: io.Discard})
+	err = p.cmd([]string{"login"}, cmdOpts{ctx: ctx, env: env, stdout: io.Discard, stderr: io.Discard})
 	env[len(env)-1] = ""
 	if err != nil {
 		p.Close()
@@ -189,6 +292,7 @@ func passLoginToken(ctx context.Context, role string, tok []byte) (*PassSession,
 		}
 		return nil, errors.New("pass-cli login failed: wrong, expired or revoked token (see the instructions above)")
 	}
+	p.loggedIn.Store(true)
 	return p, p.check(ctx)
 }
 
@@ -199,9 +303,37 @@ func (p *PassSession) Close() {
 	}
 }
 
+// cmd runs a pass-cli command in the session, until it ends or the session is
+// closed.
 func (p *PassSession) cmd(args []string, o cmdOpts) error {
-	o.env = p.env()
-	return runCmd("pass-cli", args, o)
+	if o.env == nil {
+		o.env = passEnv(p.dir)
+	}
+	if o.ctx == nil {
+		o.ctx = opCtx()
+	}
+	if o.ctx == nil {
+		o.ctx = context.Background()
+	}
+	// Not runCmd's own way to stop at the exit: that never returns, and
+	// closing the session waits for this.
+	o.atExit = true
+	err := func() error {
+		p.busy.RLock()
+		defer p.busy.RUnlock()
+		ctx, cancel := context.WithCancel(o.ctx)
+		defer cancel()
+		defer context.AfterFunc(p.ctx, cancel)()
+		if p.ctx.Err() != nil {
+			return errCancelled
+		}
+		o.ctx = ctx
+		return runCmd("pass-cli", args, o)
+	}()
+	if p.ctx.Err() != nil && isExiting() {
+		select {} // the process is about to end; don't report this as a failure
+	}
+	return err
 }
 
 // inject renders template text through pass-cli inject into out (0600).

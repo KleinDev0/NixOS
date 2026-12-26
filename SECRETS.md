@@ -87,6 +87,11 @@ identity in `/var/lib/tailscale`. Re-join or reprovision with
 - No secret is ever a command-line argument (`ps` and endpoint monitoring see
   those), a log line or an error message. Values reach pass-cli as JSON on stdin;
   the pass-cli token reaches only `pass-cli login`, through its environment.
+- Each run of nixlxc has its own Proton Pass login, which no other run uses. nixlxc
+  always logs out and deletes it at the end. If a run was killed, the next start
+  does that. If Proton can't be reached, the files are deleted and nixlxc tells you
+  that Proton may still list the session. A `pass-cli login` you ran yourself is
+  separate: end it with `pass-cli logout`.
 - Rendered files exist only in a private 0700 directory on tmpfs
   (`$XDG_RUNTIME_DIR` or `/dev/shm`) on the dev box, removed on every exit
   including Ctrl-C. They reach the container over SSH **stdin** into a private
