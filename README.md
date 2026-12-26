@@ -5,9 +5,10 @@ Each container runs one service, and everything lives in this flake.
 
 | Host        | Service                       | Pinned (manual update)  | Reachable via                |
 |-------------|-------------------------------|-------------------------|------------------------------|
+| `ca`        | step-ca (internal CA)         | none                    | Its own network only         |
 | `headscale` | Headscale + Pangolin Newt     | headscale, fosrl-newt   | Public, through Pangolin only |
-| `immich`    | Immich (+ machine learning)   | immich                  | Tailnet, port 2283           |
-| `music`     | Navidrome                     | navidrome               | Tailnet, port 4533           |
+| `immich`    | Immich (+ machine learning)   | immich                  | Tailnet, port 2283 and HTTPS |
+| `music`     | Navidrome                     | navidrome               | Tailnet, port 4533 and HTTPS |
 
 ## Principles
 
@@ -41,6 +42,8 @@ modules/             baseline every host imports
   tailscale.nix      Tailscale client + Tailscale SSH (joining is done by nixlxc)
   host-conf.nix      tailnet name and port 80 from hosts/<name>/container.conf
   auto-upgrade.nix   nightly upgrade (base nixpkgs only)
+  internal-tls.nix   HTTPS with certificates from our own CA (hosts/ca)
+certs/               the CA's public certificates, and settings.json (domain, addresses)
 hosts/<name>/        one directory per server/service
   default.nix        NixOS config (nixosConfigurations.<name>)
   container.conf     Proxmox sizing/network for nixlxc deploy (non-secret)

@@ -708,6 +708,23 @@ The same in the web UI, under Datacenter, Permissions:
   5. Permissions, Add, API Token Permission: path /vms, token
      nixlxc@pve!dashboard, role NixlxcRead, Propagate ticked.
 
+Optional: letting the token make the certificate network (the Certs tab)
+  Without this nixlxc does that one step over root SSH, which works just as well.
+  With it, the token can change every SDN network of the cluster, so it is no
+  longer read-only. It needs SDN.Allocate and SDN.Audit on /sdn, and Sys.Audit on
+  / for the nodes' addresses:
+
+  pveum role add NixlxcNetwork --privs "SDN.Allocate SDN.Audit"
+  pveum role add NixlxcNodes --privs "Sys.Audit"
+  pveum acl modify /sdn --users nixlxc@pve --roles NixlxcNetwork
+  pveum acl modify /sdn --tokens 'nixlxc@pve!dashboard' --roles NixlxcNetwork
+  pveum acl modify / --users nixlxc@pve --roles NixlxcNodes --propagate 0
+  pveum acl modify / --tokens 'nixlxc@pve!dashboard' --roles NixlxcNodes --propagate 0
+
+  It is only needed once. To take it back afterwards:
+  pveum acl delete /sdn --users nixlxc@pve --roles NixlxcNetwork
+  pveum acl delete /sdn --tokens 'nixlxc@pve!dashboard' --roles NixlxcNetwork
+
 Expiry: give the token an expiry date, a year or less. Once it has passed, the
 API rejects the token and nixlxc says so. To renew it, run
   pveum user token modify nixlxc@pve dashboard --expire $(date -d '+1 year' +%s) --regenerate 1

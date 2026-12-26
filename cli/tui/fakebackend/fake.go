@@ -37,6 +37,8 @@ type Options struct {
 	// "untrusted" (a token but no pin) or "rejected" (the server refuses
 	// the token).
 	API string
+	// TLSDone: how many steps of the certificates' setup are done.
+	TLSDone int
 }
 
 // The pretend API server's certificate, and an older one.
@@ -55,7 +57,8 @@ type Fake struct {
 
 	settings      state.Settings
 	stale         []string // custom path keys for apps no host uses
-	apiSecret     string   // the stored token secret; never handed out
+	tlsDone       int
+	apiSecret     string // the stored token secret; never handed out
 	session       state.Role
 	entryLoggedIn bool
 	loggedIn      map[string]bool // nodes logged in to

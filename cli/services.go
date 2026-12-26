@@ -240,7 +240,7 @@ func (b *backend) SaveHost(ctx context.Context, host string, s state.HostSetting
 			return res, nil, err
 		}
 		res.Changed = true
-		if res.Problem = r.commitFile(ctx, r.rel(p), host+": "+strings.Join(what, ", ")); res.Problem != "" {
+		if res.Problem = r.commitFiles(ctx, host+": "+strings.Join(what, ", "), r.rel(p)); res.Problem != "" {
 			return res, nil, nil
 		}
 		res.Committed = true
@@ -265,19 +265,19 @@ func (r *Repo) git(ctx context.Context, args ...string) (string, error) {
 	return strings.TrimSpace(out.String()), err
 }
 
-// commitFile commits that one file and nothing else that may be staged. It
+// commitFiles commits those files and nothing else that may be staged. It
 // returns what went wrong, or "".
-func (r *Repo) commitFile(ctx context.Context, file, msg string) string {
+func (r *Repo) commitFiles(ctx context.Context, msg string, files ...string) string {
 	for _, v := range []string{"GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"} {
 		id, err := r.git(ctx, "var", v)
 		if err != nil || !strings.Contains(id, noReply+">") {
 			return "Saved but not committed: git has no GitHub no-reply address here. Set user.email for this repo first."
 		}
 	}
-	if _, err := r.git(ctx, "add", "--", file); err != nil {
+	if _, err := r.git(ctx, append([]string{"add", "--"}, files...)...); err != nil {
 		return "It is saved but not committed: " + err.Error()
 	}
-	if _, err := r.git(ctx, "commit", "--quiet", "--only", "-m", msg, "--", file); err != nil {
+	if _, err := r.git(ctx, append([]string{"commit", "--quiet", "--only", "-m", msg, "--"}, files...)...); err != nil {
 		return "It is saved but not committed: " + err.Error()
 	}
 	return ""

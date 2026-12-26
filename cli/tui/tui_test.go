@@ -722,7 +722,7 @@ func TestQuit(t *testing.T) {
 func TestEveryScreenFits(t *testing.T) {
 	for _, size := range [][2]int{{80, 24}, {100, 30}, {140, 40}, {200, 60}} {
 		h := newHarness(t, fakebackend.Options{Session: state.Viewer}, size[0], size[1], Options{})
-		for _, tab := range []string{"1", "2", "3", "4"} {
+		for _, tab := range []string{"1", "2", "3", "4", "5"} {
 			h.press(tab)
 			h.checkGeometry()
 			h.press("?")
@@ -734,7 +734,7 @@ func TestEveryScreenFits(t *testing.T) {
 
 func TestNoColor(t *testing.T) {
 	h := newHarness(t, fakebackend.Options{Session: state.Viewer}, 100, 30, Options{NoColor: true})
-	for _, tab := range []string{"1", "2", "3", "4"} {
+	for _, tab := range []string{"1", "2", "3", "4", "5"} {
 		h.press(tab)
 		f := h.m.render()
 		if strings.Contains(f, "\x1b[38") || strings.Contains(f, "\x1b[48") || strings.Contains(f, "\x1b[3") && strings.Contains(f, ";2;") {
@@ -765,7 +765,7 @@ func TestNoColorEnvironment(t *testing.T) {
 }
 
 func TestParseTab(t *testing.T) {
-	for in, want := range map[string]Tab{"secrets": TabSecrets, "nas": TabNAS, "setup": TabSettings, "hosts": TabHosts} {
+	for in, want := range map[string]Tab{"secrets": TabSecrets, "nas": TabNAS, "setup": TabSettings, "certs": TabCerts, "hosts": TabHosts} {
 		if got, ok := ParseTab(in); !ok || got != want {
 			t.Errorf("ParseTab(%q) = %v, %v", in, got, ok)
 		}

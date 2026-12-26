@@ -203,3 +203,20 @@ func checkCA(root, inter *x509.Certificate, domain string, now time.Time) error 
 	}
 	return nil
 }
+
+// storeKey saves a key as the only field of the template's item and checks
+// that it reads back.
+func storeKey(p *PassSession, t *Template, k *ecdsa.PrivateKey) error {
+	v, err := encodeKey(k)
+	if err != nil {
+		return err
+	}
+	cur, err := auditItem(p, t)
+	if err != nil {
+		return err
+	}
+	if cur.state == stDuplicate {
+		return fmt.Errorf("several items in Proton Pass are called %s. Delete the extras first; nothing was changed", t.Ref())
+	}
+	return storeItem(p, cur, map[string]string{t.Fields[0].Name: v})
+}

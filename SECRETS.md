@@ -27,6 +27,7 @@ the value. `# gen: base64-32` marks values it can generate for you (`ctrl+g` in 
 | Host | Service | Variable | Reference | Template |
 |---|---|---|---|---|
 | *(all hosts)* | admin-ssh | `ADMIN_SSH_KEY` | `pass://PassCLI/admin-ssh/ADMIN_SSH_KEY` | `secrets/common/admin-ssh.env.tmpl` |
+| ca | step-ca-keys | `INTERMEDIATE_KEY_B64` | `pass://PassCLI/ca-step-ca-keys/INTERMEDIATE_KEY_B64` | `secrets/ca/step-ca-keys.env.tmpl` (made by the Certs tab) |
 | headscale | headscale | `HEADSCALE_SERVER_URL` | `pass://PassCLI/headscale-headscale/HEADSCALE_SERVER_URL` | `secrets/headscale/headscale.env.tmpl` |
 | headscale | headscale | `HEADSCALE_DNS_BASE_DOMAIN` | `pass://PassCLI/headscale-headscale/HEADSCALE_DNS_BASE_DOMAIN` | `secrets/headscale/headscale.env.tmpl` |
 | headscale | newt | `PANGOLIN_ENDPOINT` | `pass://PassCLI/headscale-newt/PANGOLIN_ENDPOINT` | `secrets/headscale/newt.env.tmpl` |
@@ -45,6 +46,21 @@ only `admin-ssh`, your SSH public key. Check or fill it on the **Secrets** tab
 (`nixlxc secrets audit common`).
 Headscale and Immich themselves need no secrets: Headscale generates its own keys in
 `/var/lib/headscale`, and Immich talks to its local PostgreSQL over a Unix socket.
+
+## The internal CA's keys
+
+`nixlxc` makes them (the Certs tab) and nothing else should.
+
+| Key | Where | If it leaks |
+|---|---|---|
+| Root key | Proton Pass, vault **`NixlxcRootCA`**, item `internal-ca-root`. Never on a server, in no template | Make a new root and install it on every device |
+| Intermediate key | Proton Pass (`PassCLI`) and the `ca` container | The same: clients don't check for revocation |
+| Services' keys | Only on the host that made them | That one name can be impersonated for up to 90 days |
+
+The root has a vault of its own because access tokens reach one vault: don't grant the
+deploy tokens access to it. Both CA certificates carry a name constraint, so a stolen key
+is no use against any site outside our domain, on devices that check it.
+`certs/*.pem` and `certs/root.cer` are public certificates, not secrets.
 
 ## Tailscale pre-auth keys: deliberately not stored
 

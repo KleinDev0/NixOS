@@ -273,6 +273,12 @@ func (hm *helpModal) view(m *model, w int) (string, []string, []hint) {
 		row("A", "do that for every app")
 		row("e", "change the selected app's export path on the NAS")
 		row("c", "log in to a node that needs a password")
+	case m.tab == TabCerts:
+		sec("Certs")
+		row("n", "see what the next setup step would do")
+		row("enter", "do the selected step, or show the QR code for a phone")
+		row("i", "renew the intermediate certificate (devices need no change)")
+		row("c", "log in to a node that needs a password")
 	case m.tab == TabSettings:
 		sec("Settings")
 		row("enter", "change the selected setting")
@@ -291,7 +297,7 @@ func (hm *helpModal) view(m *model, w int) (string, []string, []hint) {
 	l = append(l, "  "+th.mark(lvGood, "good", 0)+"   "+th.mark(lvWarn, "needs attention", 0)+"   "+th.mark(lvBad, "wrong or missing", 0))
 	l = append(l, "  "+th.mark(lvUnknown, "not checked yet, or unknown", 0)+"   "+th.mark(lvBusy, "in progress", m.frame))
 	sec("Everywhere")
-	row("1 2 3 4", "switch to the Hosts, Secrets, NAS or Settings tab")
+	row("1 2 3 4 5", "switch to the Hosts, Secrets, NAS, Settings or Certs tab")
 	row("tab", "next tab (shift+tab goes back)")
 	row(th.arrowUp()+" "+th.arrowDown(), "move the selection")
 	row("pgup pgdn", "scroll the details of the selected row")

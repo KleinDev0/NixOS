@@ -739,6 +739,8 @@ func (m *model) badge(t Tab) (string, level, string, string) {
 		return m.secretsBadge()
 	case TabNAS:
 		return m.nasBadge()
+	case TabCerts:
+		return m.certsBadge()
 	}
 	return m.settingsBadge()
 }

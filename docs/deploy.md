@@ -662,6 +662,52 @@ Saving commits that one file, whatever else is staged, and pushes the branch if 
 so. nixlxc refuses to commit or push with an email address that isn't a GitHub no-reply
 one, because the repo is public. The container shows **update waiting** until you press `u`.
 
+### HTTPS with our own certificates: the Certs tab
+
+`music` and `immich` get HTTPS from an internal certificate authority, `ca`. HTTP keeps
+working beside it, so a device that doesn't accept our certificate loses nothing.
+
+Open the **Certs** tab (`5`) and press `n` until nothing is left to do. Each step is a plan
+you accept first:
+
+1. **Create the certificate network**: a virtual network inside Proxmox (an SDN zone of
+   type VXLAN) without a gateway. Every node reloads its network, so do this at home.
+   nixlxc uses the API token if it may change SDN (`nixlxc help api`), root SSH otherwise.
+2. **Make the root certificate**: the keys are made in memory and stored in Proton Pass.
+   This needs the browser login. The public certificates are committed to `certs/`.
+3. **Put it on GitHub**: pushes `main`. Hosts and devices get the certificate from there.
+4. **Set up the CA container**.
+5. **Use the domain on the tailnet**: sets Headscale's `HEADSCALE_DNS_BASE_DOMAIN`. Full
+   tailnet names change; machines stay joined.
+6. **Turn on HTTPS** for each service: an ordinary update of the container.
+
+Below the steps are instructions per device, with a QR code for phones.
+
+**What connects to what.** `ca` is on the certificate network only: no tailnet, no
+internet, no SSH, port 443 open. Reach it with `pct enter`. Services ask it for
+certificates there, and it connects back to their port 443 to check the name. Both find
+each other through `/etc/hosts`, so Headscale has no say in it. VXLAN is not encrypted
+between nodes: it relies on your LAN being trusted.
+
+**What renews itself.** Service certificates live 90 days and renew after about 60. If `ca`
+is down, there are about 30 days to fix it. Nothing alerts you yet: the Certs tab
+shows a certificate that ends within 14 days.
+
+**What doesn't.**
+
+- `ca` has no internet, so it can't upgrade itself. Update it on the Hosts tab (`u`) every
+  month or so. nixlxc builds it on your dev box with the latest stable packages.
+- The intermediate lasts 2 years. The tab says when it is due: press `i`, then do the
+  steps that are open again. Devices need no change.
+- The root lasts 10 years. A new one has to be installed on every device.
+
+**Changing the domain.** Set `domain` in `certs/settings.json`, commit it, and go through the
+steps again. The root is limited to its domain, so this makes a new root, and every
+device needs that one.
+
+**Adding a service.** Give the host an address in `certs/settings.json`, set
+`site.https.port` in its `default.nix`, push, and do its step on the Certs tab.
+
 ### Moving a container to another node
 
 Use Proxmox's own migration. Nothing in this repo needs re-running:

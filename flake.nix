@@ -47,7 +47,7 @@
           "."
           "tui"
         ];
-        vendorHash = "sha256-/sICe0qQET7K9beHuGZWZ+ddaBgsy5T4r+qnMyNym7I=";
+        vendorHash = "sha256-7wsTtlJJTh3M4YjRn6wq0TxFZIP/XdazIGPemPJhlrY=";
         env.CGO_ENABLED = 0;
         ldflags = [
           "-s"

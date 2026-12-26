@@ -112,6 +112,10 @@ type model struct {
 	secrets secretsTab
 	nasTab  nasTab
 	setTab  settingsTab
+	certs   certsTab
+
+	tls    state.TLSSnapshot
+	tlsSrc source
 
 	review  *reviewState
 	run     *runState
@@ -217,7 +221,7 @@ func (m *model) refreshAll(local bool) tea.Cmd {
 		cmds = append(cmds, m.loadLocal())
 	}
 	if m.configured() {
-		cmds = append(cmds, m.loadCluster(), m.loadNAS())
+		cmds = append(cmds, m.loadCluster(), m.loadNAS(), m.loadTLS())
 	}
 	if m.b.Session() != state.NoRole {
 		cmds = append(cmds, m.loadAudit())
@@ -288,7 +292,7 @@ func (m *model) loadTailnets() tea.Cmd {
 }
 
 func (m *model) busy() bool {
-	if m.clusterSrc.loading || m.nasSrc.loading || m.audit.loading || m.connecting != "" {
+	if m.clusterSrc.loading || m.nasSrc.loading || m.tlsSrc.loading || m.audit.loading || m.connecting != "" {
 		return true
 	}
 	for _, e := range m.tailnet {
@@ -372,7 +376,7 @@ func (m *model) update(msg tea.Msg) tea.Cmd {
 			m.setTab.reset(m)
 		}
 		if msg.thenRemote && m.configured() {
-			return tea.Batch(m.loadCluster(), m.loadNAS())
+			return tea.Batch(m.loadCluster(), m.loadNAS(), m.loadTLS())
 		}
 		return nil
 	case clusterMsg:
@@ -388,6 +392,11 @@ func (m *model) update(msg tea.Msg) tea.Cmd {
 	case nasMsg:
 		if m.nasSrc.finish(msg.gen, msg.err) && msg.err == nil {
 			m.nas = msg.snap
+		}
+		return nil
+	case tlsMsg:
+		if m.tlsSrc.finish(msg.gen, msg.err) {
+			m.tls = msg.snap // what needs no login is there even with an error
 		}
 		return nil
 	case servicesMsg:
@@ -425,7 +434,7 @@ func (m *model) update(msg tea.Msg) tea.Cmd {
 		} else if msg.err == nil {
 			m.setFlash(lvGood, "Logged in to "+nodeLabel(msg.node)+". Reading the cluster and the NAS again.")
 		}
-		cmd := tea.Batch(m.loadCluster(), m.loadNAS())
+		cmd := tea.Batch(m.loadCluster(), m.loadNAS(), m.loadTLS())
 		if msg.err == nil && then != nil {
 			cmd = tea.Batch(cmd, then(m))
 		}
@@ -596,11 +605,14 @@ func (m *model) onKey(k tea.KeyPressMsg) tea.Cmd {
 	case "4":
 		m.tab = TabSettings
 		return nil
+	case "5":
+		m.tab = TabCerts
+		return nil
 	case "tab":
-		m.tab = (m.tab + 1) % 4
+		m.tab = (m.tab + 1) % 5
 		return nil
 	case "shift+tab":
-		m.tab = (m.tab + 3) % 4
+		m.tab = (m.tab + 4) % 5
 		return nil
 	case "p":
 		if m.run != nil {
@@ -618,6 +630,8 @@ func (m *model) onKey(k tea.KeyPressMsg) tea.Cmd {
 		return m.nasTab.key(m, k)
 	case TabSettings:
 		return m.setTab.key(m, k)
+	case TabCerts:
+		return m.certs.key(m, k)
 	}
 	return nil
 }
@@ -731,6 +745,8 @@ func (m *model) dashboardView(w, h int) []string {
 		body = m.nasTab.view(m, w, bodyH)
 	case TabSettings:
 		body = m.setTab.view(m, w, bodyH)
+	case TabCerts:
+		body = m.certs.view(m, w, bodyH)
 	}
 	out = append(out, m.th.block(body, w, bodyH)...)
 	out = append(out, m.statusLine(w))
@@ -761,7 +777,7 @@ func (m *model) tabBar(w int) string {
 		short string
 	}
 	tabs := []tb{}
-	for t := TabHosts; t <= TabSettings; t++ {
+	for t := TabHosts; t <= TabCerts; t++ {
 		name, l, long, short := m.badge(t)
 		tabs = append(tabs, tb{name, l, long, short})
 	}
@@ -853,6 +869,8 @@ func (m *model) dashboardHints() []hint {
 		hs = m.nasTab.hints(m)
 	case TabSettings:
 		hs = m.setTab.hints(m)
+	case TabCerts:
+		hs = m.certs.hints(m)
 	}
 	if m.tab == TabSettings && m.setTab.editing {
 		return hs

@@ -330,7 +330,7 @@ func (b *backend) PlanUpdate(ctx context.Context, host string) (state.Plan, erro
 			if ok, err := hasBridge(ctx, cl, ct.Node, s.Bridge); err != nil {
 				return p, err
 			} else if !ok {
-				p.Blockers = append(p.Blockers, fmt.Sprintf("%s has no certificate network (%s) yet. Set it up first, on the Certificates tab.", ct.Node, s.Bridge))
+				p.Blockers = append(p.Blockers, fmt.Sprintf("%s has no certificate network (%s) yet. Set it up first, on the Certs tab.", ct.Node, s.Bridge))
 			}
 			p.Steps = append(p.Steps, state.PlanStep{Target: host, Action: "Add the certificate network", Detail: "A second network card on " + s.Bridge + ", which has no internet. No restart is needed."})
 		}

@@ -31,6 +31,7 @@ const (
 	TabSecrets
 	TabNAS
 	TabSettings
+	TabCerts
 )
 
 // ParseTab maps a subcommand or tab name ("hosts", "secrets", "nas",
@@ -43,6 +44,8 @@ func ParseTab(name string) (Tab, bool) {
 		return TabSecrets, true
 	case "nas":
 		return TabNAS, true
+	case "certificates", "certs":
+		return TabCerts, true
 	case "settings", "setup":
 		return TabSettings, true
 	}

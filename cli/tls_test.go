@@ -6,6 +6,8 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -19,7 +21,7 @@ func TestTLSSettings(t *testing.T) {
 	}
 	// Every host on the certificate network is a host of the repo.
 	for _, h := range s.hosts() {
-		if err := r.ValidateHost(h); err != nil {
+		if _, err := os.Stat(filepath.Join(r.Root, "hosts", h, "container.conf")); err != nil {
 			t.Errorf("%s: %v", h, err)
 		}
 	}
