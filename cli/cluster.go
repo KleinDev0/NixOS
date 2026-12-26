@@ -28,6 +28,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/KleinDev0/NixOS/cli/state"
 )
@@ -166,11 +167,23 @@ type Cluster struct {
 	mu        sync.Mutex // guards the fields below
 	entryNode string
 	masters   map[string]bool // destinations with a running control master
-	idx       *Index
+	// refused: logins that would have had to ask something, and when. They are
+	// not tried again for a while: a few refused logins in a row and the
+	// server blocks this machine (OpenSSH's PerSourcePenalties).
+	refused map[string]refusal
+	idx     *Index
 }
 
+type refusal struct {
+	at  time.Time
+	err *state.LoginNeeded
+}
+
+// refusedFor: how long a refused login counts for later reads.
+const refusedFor = time.Minute
+
 func newCluster(cfg *Config, interactive bool) *Cluster {
-	return &Cluster{cfg: cfg, interactive: interactive, masters: map[string]bool{}}
+	return &Cluster{cfg: cfg, interactive: interactive, masters: map[string]bool{}, refused: map[string]refusal{}}
 }
 
 // connect makes sure the entry node's master is up and its name is known.
@@ -302,6 +315,15 @@ func (c *Cluster) openMaster(ctx context.Context, node string, fe state.Frontend
 	if c.hasMaster(key) {
 		return nil
 	}
+	asks := fe != nil || c.interactive
+	if !asks {
+		c.mu.Lock()
+		r := c.refused[key]
+		c.mu.Unlock()
+		if r.err != nil && time.Since(r.at) < refusedFor {
+			return r.err
+		}
+	}
 	cp, err := c.controlPath()
 	if err != nil {
 		return err
@@ -339,6 +361,9 @@ func (c *Cluster) openMaster(ctx context.Context, node string, fe state.Frontend
 		msg, _ := os.ReadFile(errf.Name())
 		if fe == nil && !c.interactive {
 			if ln := c.loginNeeded(node, string(msg)); ln != nil {
+				c.mu.Lock()
+				c.refused[key] = refusal{time.Now(), ln}
+				c.mu.Unlock()
 				return ln
 			}
 		}
@@ -346,6 +371,7 @@ func (c *Cluster) openMaster(ctx context.Context, node string, fe state.Frontend
 	}
 	c.mu.Lock()
 	c.masters[key] = true
+	delete(c.refused, key)
 	c.mu.Unlock()
 	destCopy := c.connArgs(node, cp)
 	addCleanup(func() {
@@ -427,6 +453,9 @@ func (c *Cluster) sshError(node, stderr string) error {
 			return fmt.Errorf("the root SSH login to %s was refused. Without a terminal ssh can't ask for a password, so this needs an SSH key in /root/.ssh/authorized_keys on the node. Try: %s", who, hint)
 		}
 		return fmt.Errorf("the root SSH login to %s was refused. Check the password, and that the node allows root to log in with one (PermitRootLogin yes in /etc/ssh/sshd_config, which is Proxmox's default). To see ssh's own messages, try: %s", who, hint)
+	}
+	if strings.Contains(stderr, "Connection closed by") || strings.Contains(stderr, "Connection reset by") || strings.Contains(stderr, "Not allowed at this time") {
+		return fmt.Errorf("%s closed the connection before a login. After several refused logins an SSH server blocks the address they came from for a while: wait two minutes without trying, then log in with: %s", who, hint)
 	}
 	last := strings.TrimSpace(stderr)
 	if i := strings.LastIndex(last, "\n"); i >= 0 {
