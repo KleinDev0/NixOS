@@ -16,10 +16,11 @@ Each container runs one service, and everything lives in this flake.
   Nothing extra is installed unless a host asks for it.
 - **Locked down**: inbound is default-deny. Only TCP 22 (OpenSSH) is open.
   Service ports are opened on `tailscale0` only. No ping.
+  On the tailnet, anything the access policy (`hosts/headscale/policy.nix`) does not allow is blocked.
   SSH accepts keys only, for the admin user only. No root login, no passwords.
 - **Tailscale everywhere**: every host joins the Headscale tailnet with Tailscale SSH, unless its `container.conf` says `TAILNET=no` (headscale itself does).
-  Tailscale SSH stays closed until Headscale has an SSH policy (see docs/deploy.md).
-  OpenSSH stays available as the fallback.
+  Tailscale SSH stays off: the access policy has no rule for it (see docs/deploy.md).
+  OpenSSH works on the local network.
 - **Auto-updates, except the primary service**: hosts rebuild nightly with the base
   `nixpkgs` moved to the latest stable commit. Each service's main package comes
   from its own `nixpkgs-<service>` input, which stays at the commit in `flake.lock`.
@@ -47,6 +48,7 @@ certs/               the CA's public certificates, and settings.json (domain, ad
 hosts/<name>/        one directory per server/service
   default.nix        NixOS config (nixosConfigurations.<name>)
   container.conf     Proxmox sizing/network for nixlxc deploy (non-secret)
+  policy.nix         headscale only: who may reach what on the tailnet (policy-check.nix tests it)
 hosts/lxc-template/  base image every container starts from
 secrets/<name>/      <service>.env.tmpl: pass:// references (+ help) for pass-cli inject
 cli/                 nixlxc: deploy dashboard and commands (Go), run from the dev box
