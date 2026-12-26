@@ -90,7 +90,7 @@ func decideRebuildSource(ctx context.Context, r *Repo, hosts []string) (rebuildS
 			return src, errCancelled
 		}
 	}
-	args := []string{"diff", "--name-only", "origin/HEAD", src.rev, "--", "flake.nix", "flake.lock", "site.nix", "modules"}
+	args := []string{"diff", "--name-only", "origin/HEAD", src.rev, "--", "flake.nix", "flake.lock", "site.nix", "modules", "certs"}
 	for _, h := range hosts {
 		args = append(args, "hosts/"+h)
 	}
@@ -563,7 +563,11 @@ func deploySteps(r *Repo, h, node string, c ContainerConf, src rebuildSource) []
 		}
 		steps = append(steps, state.PlanStep{Target: h, Action: "Push secrets", Detail: "Copies " + strings.Join(files, ", ") + " to " + secretsDirInCT + ", readable by root only."})
 	}
-	steps = append(steps, rebuildSteps(h, src)...)
+	if offline(c) {
+		steps = append(steps, offlineSteps(h)...)
+	} else {
+		steps = append(steps, rebuildSteps(h, src)...)
+	}
 	steps = append(steps,
 		state.PlanStep{Target: h, Action: "Install the admin SSH key", Detail: "The deploy stops if this fails, because every SSH login would be refused."},
 	)
@@ -708,8 +712,16 @@ func deployOne(r *Repo, cl *Cluster, rs *renderSet, src rebuildSource, node, hos
 	if err != nil {
 		return err
 	}
+	createArgs := pctCreateArgs(vmid, host, c)
+	nic, err := r.certNIC(host)
+	if err != nil {
+		return err
+	}
+	if nic != "" {
+		createArgs = append(createArgs, "--net1", nic)
+	}
 	logf("%s: creating container %s on %s", host, vmid, node)
-	if err := cl.run(node, shjoin(append([]string{"pct"}, pctCreateArgs(vmid, host, c)...)...), cmdOpts{}); err != nil {
+	if err := cl.run(node, shjoin(append([]string{"pct"}, createArgs...)...), cmdOpts{}); err != nil {
 		if errors.Is(err, errCancelled) {
 			return err
 		}
@@ -728,7 +740,7 @@ func deployOne(r *Repo, cl *Cluster, rs *renderSet, src rebuildSource, node, hos
 	if err := waitRunning(cl, node, vmid); err != nil {
 		return err
 	}
-	if err := waitDNS(cl, vmid); err != nil {
+	if err := waitReady(cl, vmid, c); err != nil {
 		return err
 	}
 
@@ -738,7 +750,7 @@ func deployOne(r *Repo, cl *Cluster, rs *renderSet, src rebuildSource, node, hos
 	}
 
 	enter := cl.sshHint(node, true) + " pct enter " + vmid
-	if err := rebuildCT(r, cl, src, host, vmid); err != nil {
+	if err := switchCT(r, cl, src, host, vmid, c); err != nil {
 		if errors.Is(err, errCancelled) {
 			return err
 		}

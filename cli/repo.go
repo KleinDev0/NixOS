@@ -123,6 +123,7 @@ var confDefaults = map[string]string{
 	"HWADDR":       "", // fixed MAC (for a DHCP reservation), empty for random
 	"ONBOOT":       "1",
 	"TAILNET":      "yes",                               // join the tailnet; only read by nixlxc
+	"OFFLINE":      "no",                                // no internet: its system is built here and copied in (offline.go)
 	"TAILNET_NAME": "",                                  // its name on the tailnet, empty for the host name (modules/host-conf.nix)
 	"WEB_PORT":     "",                                  // where port 80 on the tailnet leads, empty for nowhere (modules/host-conf.nix)
 	"MP0":          "", "MP1": "", "MP2": "", "MP3": "", // bind mounts, pct --mpN syntax
@@ -142,6 +143,7 @@ var confValid = map[string]*regexp.Regexp{
 	"HWADDR":       regexp.MustCompile(`^(([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2})?$`),
 	"ONBOOT":       regexp.MustCompile(`^[01]$`),
 	"TAILNET":      regexp.MustCompile(`^(yes|no)$`),
+	"OFFLINE":      regexp.MustCompile(`^(yes|no)$`),
 	"TAILNET_NAME": regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)?$`),
 	"WEB_PORT":     regexp.MustCompile(`^([1-9][0-9]{0,4})?$`),
 	"MP0":          regexp.MustCompile(`^[A-Za-z0-9/_.,=:-]*$`),
@@ -246,7 +248,11 @@ func (r *Repo) NASApps() ([]string, error) {
 // pctCreateArgs: the exact `pct create` arguments for a host, as the bash
 // deploy script built them.
 func pctCreateArgs(vmid, host string, c ContainerConf) []string {
-	net := "name=eth0,bridge=" + c["BRIDGE"] + ",ip=dhcp"
+	ip := "dhcp"
+	if offline(c) {
+		ip = "manual" // its address is in its NixOS configuration
+	}
+	net := "name=eth0,bridge=" + c["BRIDGE"] + ",ip=" + ip
 	if c["VLAN"] != "" {
 		net += ",tag=" + c["VLAN"]
 	}

@@ -31,6 +31,9 @@
     units = [ "navidrome" ];
   };
 
+  # HTTPS next to the HTTP port (modules/internal-tls.nix).
+  site.https.port = config.services.navidrome.settings.Port;
+
   networking.firewall.interfaces.tailscale0.allowedTCPPorts = [
     config.services.navidrome.settings.Port
   ];

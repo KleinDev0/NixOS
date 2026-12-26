@@ -9,19 +9,10 @@
 { config, lib, ... }:
 let
   hostName = config.networking.hostName;
-  file = ../hosts + "/${hostName}/container.conf";
-  lines = lib.optionals (builtins.pathExists file) (lib.splitString "\n" (builtins.readFile file));
-  # The last line for a key wins, as in nixlxc.
-  get =
-    key: default:
-    let
-      values = builtins.filter (v: v != null) (map (builtins.match "${key}=(.*)") lines);
-      value = if values == [ ] then "" else builtins.head (lib.last values);
-    in
-    if value == "" then default else value;
+  conf = import ./lib/container-conf.nix { inherit lib; };
 
-  tailnetName = get "TAILNET_NAME" hostName;
-  webPort = get "WEB_PORT" null;
+  tailnetName = conf.tailnetName hostName;
+  webPort = conf.get hostName "WEB_PORT" null;
   fw = config.networking.firewall;
   ports = f: {
     tcp = f.allowedTCPPorts;

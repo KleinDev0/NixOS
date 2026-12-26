@@ -28,5 +28,8 @@
     units = [ "immich-server" ];
   };
 
+  # HTTPS next to the HTTP port (modules/internal-tls.nix).
+  site.https.port = config.services.immich.port;
+
   networking.firewall.interfaces.tailscale0.allowedTCPPorts = [ config.services.immich.port ];
 }

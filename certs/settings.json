@@ -1,0 +1,13 @@
+{
+  "domain": "c2",
+  "bridge": "certnet",
+  "zone": "certs",
+  "tag": 50,
+  "mtu": 1450,
+  "prefixLength": 24,
+  "addresses": {
+    "ca": "10.50.0.2",
+    "music": "10.50.0.3",
+    "immich": "10.50.0.4"
+  }
+}

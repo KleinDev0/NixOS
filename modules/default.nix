@@ -10,6 +10,7 @@
     ./firewall.nix
     ./tailscale.nix
     ./host-conf.nix
+    ./internal-tls.nix
     ./auto-upgrade.nix
   ];
 }

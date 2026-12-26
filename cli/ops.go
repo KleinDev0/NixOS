@@ -314,6 +314,27 @@ func (b *backend) PlanUpdate(ctx context.Context, host string) (state.Plan, erro
 		set = append(set, "--"+mp, conf[k])
 		p.Steps = append(p.Steps, state.PlanStep{Target: host, Action: "Add the mount " + src, Detail: "To container " + ct.VMID + " on " + ct.Node + ", as " + mp + "."})
 	}
+	var nicSet []string
+	if nic, err := b.repo.certNIC(host); err != nil {
+		return p, err
+	} else if nic != "" {
+		s, _ := b.repo.tlsSettings()
+		var blocker string
+		if nicSet, blocker, err = planNIC(nic, out, ct.VMID); err != nil {
+			return p, err
+		}
+		if blocker != "" {
+			p.Blockers = append(p.Blockers, blocker)
+		}
+		if len(nicSet) > 0 {
+			if ok, err := hasBridge(ctx, cl, ct.Node, s.Bridge); err != nil {
+				return p, err
+			} else if !ok {
+				p.Blockers = append(p.Blockers, fmt.Sprintf("%s has no certificate network (%s) yet. Set it up first, on the Certificates tab.", ct.Node, s.Bridge))
+			}
+			p.Steps = append(p.Steps, state.PlanStep{Target: host, Action: "Add the certificate network", Detail: "A second network card on " + s.Bridge + ", which has no internet. No restart is needed."})
+		}
+	}
 	nas, err := nasPreflight(ctx, cl, cfg, ct.Node, host, conf)
 	if err != nil {
 		return p, err
@@ -329,7 +350,11 @@ func (b *backend) PlanUpdate(ctx context.Context, host string) (state.Plan, erro
 	if w := unpushedWarning(src); w != "" {
 		p.Warnings = append(p.Warnings, w)
 	}
-	p.Steps = append(p.Steps, rebuildSteps(host, src)...)
+	if offline(conf) {
+		p.Steps = append(p.Steps, offlineSteps(host)...)
+	} else {
+		p.Steps = append(p.Steps, rebuildSteps(host, src)...)
+	}
 	if len(p.Blockers) > 0 {
 		return p, nil
 	}
@@ -354,12 +379,18 @@ func (b *backend) PlanUpdate(ctx context.Context, host string) (state.Plan, erro
 			if err := waitRunning(cl, ct.Node, ct.VMID); err != nil {
 				return err
 			}
-			if err := waitDNS(cl, ct.VMID); err != nil {
+			if err := waitReady(cl, ct.VMID, conf); err != nil {
 				return err
 			}
 		}
+		if len(nicSet) > 0 {
+			stepf("Adding the certificate network to %s", host)
+			if err := cl.run(ct.Node, shjoin(append([]string{"pct", "set", ct.VMID}, nicSet...)...), cmdOpts{}); err != nil {
+				return fmt.Errorf("%s: adding the certificate network failed: %w", host, err)
+			}
+		}
 		stepf("Switching %s to the new configuration", host)
-		if err := rebuildCT(b.repo, cl, src, host, ct.VMID); err != nil {
+		if err := switchCT(b.repo, cl, src, host, ct.VMID, conf); err != nil {
 			if errors.Is(err, errCancelled) {
 				return err
 			}

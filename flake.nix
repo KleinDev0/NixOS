@@ -37,6 +37,7 @@
           fileset = lib.fileset.unions [
             ./cli
             ./secrets
+            ./certs
             (lib.fileset.fileFilter (f: f.name == "container.conf") ./hosts)
           ];
         };
@@ -81,6 +82,7 @@
       # One entry per container. The attribute name is the hostname passed to
       # `nixlxc deploy` and must match hosts/<name>/ and secrets/<name>/.
       hosts = {
+        ca = { };
         headscale = { };
         immich = { };
         music = { };
