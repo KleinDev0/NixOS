@@ -29,12 +29,12 @@ it, so nixlxc never asks for it and refuses a value typed for it.
 | Host | Service | Variable | Reference | Template |
 |---|---|---|---|---|
 | *(all hosts)* | admin-ssh | `ADMIN_SSH_KEY` | `pass://PassCLI/admin-ssh/ADMIN_SSH_KEY` | `secrets/common/admin-ssh.env.tmpl` |
-| ca | step-ca-keys | `INTERMEDIATE_KEY_B64` | `pass://PassCLI/ca-step-ca-keys/INTERMEDIATE_KEY_B64` | `secrets/ca/step-ca-keys.env.tmpl` (made by the Certs tab) |
 | authentik | authentik | `AUTHENTIK_SECRET_KEY` | `pass://PassCLI/authentik-authentik/AUTHENTIK_SECRET_KEY` | `secrets/authentik/authentik.env.tmpl` (generate it) |
 | authentik | authentik | `AUTHENTIK_BOOTSTRAP_PASSWORD` | `pass://PassCLI/authentik-authentik/AUTHENTIK_BOOTSTRAP_PASSWORD` | `secrets/authentik/authentik.env.tmpl` (generate it; only read on the first start) |
 | authentik | newt | `PANGOLIN_ENDPOINT` | `pass://PassCLI/authentik-newt/PANGOLIN_ENDPOINT` | `secrets/authentik/newt.env.tmpl` |
 | authentik | newt | `NEWT_ID` | `pass://PassCLI/authentik-newt/NEWT_ID` | `secrets/authentik/newt.env.tmpl` |
 | authentik | newt | `NEWT_SECRET` | `pass://PassCLI/authentik-newt/NEWT_SECRET` | `secrets/authentik/newt.env.tmpl` |
+| ca | step-ca-keys | `INTERMEDIATE_KEY_B64` | `pass://PassCLI/ca-step-ca-keys/INTERMEDIATE_KEY_B64` | `secrets/ca/step-ca-keys.env.tmpl` (made by the Certs tab) |
 | headscale | headscale | `HEADSCALE_SERVER_URL` | `pass://PassCLI/headscale-headscale/HEADSCALE_SERVER_URL` | `secrets/headscale/headscale.env.tmpl` |
 | headscale | headscale | `HEADSCALE_DNS_BASE_DOMAIN` | `pass://PassCLI/headscale-headscale/HEADSCALE_DNS_BASE_DOMAIN` | `secrets/headscale/headscale.env.tmpl` |
 | headscale | headscale | `HEADSCALE_OIDC_ISSUER` | `pass://PassCLI/headscale-headscale/HEADSCALE_OIDC_ISSUER` | `secrets/headscale/headscale.env.tmpl` (`none` until Authentik is set up) |

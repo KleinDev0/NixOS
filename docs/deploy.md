@@ -1,5 +1,4 @@
-| Headscale (nightly copies only) | `<pool>/data/headscale` | `/mnt/nas/headscale` | `/var/backup/headscale` (read-write) | `100000` / `100000` |
-, `e` change the tailnet name and where port 80 leads, `t` include in the tailnet or leave out |# Deploying NixOS LXC containers on Proxmox
+# Deploying NixOS LXC containers on Proxmox
 
 Everything runs from your **dev box** (any Linux machine with Nix and flakes),
 with one tool, `nixlxc`:
@@ -20,7 +19,7 @@ summary of each tab, so the overall state is visible wherever you are.
 
 | Tab | What you see | Keys |
 |---|---|---|
-| **1 Hosts** | every host: its container (ID, node, state), tailnet state, the NAS mounts it needs and whether the container has them, its secrets. The nodes, and whether the view was read over SSH or the API. | `space` select, `d` deploy, `u` update, `s` send secrets again, `j` join or re-join the tailnet |
+| **1 Hosts** | every host: its container (ID, node, state), tailnet state, the NAS mounts it needs and whether the container has them, its secrets. The nodes, and whether the view was read over SSH or the API. | `space` select, `d` deploy, `u` update, `s` send secrets again, `j` join or re-join the tailnet, `e` change the tailnet name and where port 80 leads, `t` include in the tailnet or leave out |
 | **2 Secrets** | every Proton Pass item and field the templates read: present, missing, placeholder, stored visibly, or not checked yet | `c` log in and check, `f` fill in the next missing one, `e` change the selected field, `l` log out |
 | **3 NAS** | every data source: whether the NAS exports it, its state on each node (unit, mount, marker), and the containers that use it | `a` repair this one, `A` repair all, `e` change its export path |
 | **4 Settings** | your local settings, with validation, and the optional Proxmox API token | `enter` edit, `s` save, `u` undo, `t` test the API connection, `h` token instructions |
@@ -372,6 +371,7 @@ and bind-mounted into its container. Nothing appears in the Proxmox storage menu
 |---|---|---|---|---|
 | Immich | `<pool>/data/immich` | `/mnt/nas/immich` | `/var/lib/immich` (read-write) | `102001` / `102001` |
 | Navidrome | `<pool>/data/navidrome` (music library) | `/mnt/nas/navidrome` | `/srv/music` (read-only) | `102002` / `102002` |
+| Headscale (nightly copies only) | `<pool>/data/headscale` | `/mnt/nas/headscale` | `/var/backup/headscale` (read-write) | `100000` / `100000` |
 | Authentik (nightly dumps only) | `<pool>/data/authentik` | `/mnt/nas/authentik` | `/var/backup/authentik` (read-write) | `100071` / `100071` |
 
 Why 102001: the containers are unprivileged, so a uid N inside is uid 100000+N
@@ -644,9 +644,11 @@ another person's devices.
 in its own config. Headscale only learns about a new one when it is updated itself, so
 after you add or change a port, update that host and `headscale`.
 
-**The admin** is the Headscale user `klein`. The unit `headscale-admin-user` creates it
-if it is missing and never changes or removes a user. A device counts as the admin's only
-if it joined as that user: check with `headscale nodes list`.
+**The admin** is the Headscale user `klein`. Without a login provider
+(`HEADSCALE_OIDC_ISSUER` is `none`), the unit `headscale-admin-user` creates it if it is
+missing. With one, the unit creates nothing: `klein` then comes from
+[logging in with Authentik](#logging-in-with-authentik). It never changes or removes a user.
+A device counts as the admin's only if it joined as that user: check with `headscale nodes list`.
 
 **To change the policy:**
 
@@ -675,15 +677,9 @@ journalctl -u headscale -n 50      # if Headscale doesn't start, this says why
 Undo the change in the repo too, or the nightly upgrade brings it back.
 
 **Never let two Headscale users be called `klein`.** At once nobody is an admin any more, and
-the next time Headscale starts, it refuses to (`multiple users found`). This happens when
-`klein` logs in through a login provider (OIDC), which makes a new user. Before that first
-login:
-
-1. Remove `systemd.services.headscale-admin-user` from `policy.nix`. In `policy-check.nix`, put
-   `headscale users create klein` in place of the two lines that run it. Update `headscale`.
-2. `headscale users rename --name klein --new-name klein-old`
-3. Log in, then log your other devices out and in again. Until then they belong to
-   `klein-old`: not an admin, and cut off from your devices that have already moved.
+the next time Headscale starts, it refuses to (`multiple users found`). The first login through
+Authentik always makes a new user, even if there is already one with that name. So rename the
+old `klein` before that login: step 8 of [Logging in with Authentik](#logging-in-with-authentik).
 
 If it already happened and Headscale still runs, only rename the old one, by its number:
 `headscale users list`, then `headscale users rename --identifier <ID> --new-name klein-old`.
@@ -718,10 +714,11 @@ the `--ssh` flag off (`modules/tailscale.nix` and the join in `cli/tailnet.go`).
 ### Logging in with Authentik
 
 New devices log in to the tailnet at Authentik, in the browser. Servers still join with
-pre-auth keys. Everything here happens in the dashboards, because it names your domains.
+pre-auth keys. Your domains go into the dashboards and Proton Pass, never into the repo.
 
 1. **Headscale's fields**: on the Secrets tab, set the three `HEADSCALE_OIDC_*` fields to
-   `none` for now. Headscale then runs as before, and `rotate` keeps working.
+   `none` for now. Headscale then runs as before, and `rotate` keeps working. Always save this
+   item with nixlxc from the updated checkout: an older one deletes the fields it doesn't know.
 2. **Newt**: create a new site in Pangolin for this host. Fill in `authentik-newt` and
    `authentik-authentik` (`ctrl+g` generates both values of the second).
 3. **NAS**: create the dataset (table above) and apply it on the NAS tab.
@@ -729,28 +726,53 @@ pre-auth keys. Everything here happens in the dashboards, because it names your 
    through a tunnel: `ssh -L 9000:127.0.0.1:9000 admin@<its LAN address>`, then
    `http://localhost:9000`. Log in as `akadmin` with the bootstrap password.
 5. **In Authentik**:
-   - Make your own user and add it to `authentik Admins`.
+   - Make your own user and add it to `authentik Admins`. Its username has to be exactly
+     `klein`: the access policy knows the admin by that name.
    - *Flows > default-authentication-flow*: set the MFA validation stage to force users to set
      one up. By default, users without one skip it.
-   - Make a group named exactly `tailnet`. Only its members may join.
+   - Make a group named exactly `tailnet` and add your user. Only its members may join.
    - *Applications > Create with provider*: OAuth2, slug `headscale`, confidential, redirect URI
      (strict) `https://<headscale's domain>/oidc/callback`, a signing key, **no** encryption key.
 6. **In Pangolin**: publish Authentik's domain as an HTTP resource on the new site, targeting
    `127.0.0.1:9000`, with **SSO / authentication off**.
    Then log in there and add a passkey and a second way in to your user and to `akadmin`. Not
    earlier: a passkey only works on the address it was made on.
-7. **Headscale**: `nixlxc update headscale` first, so that the group is enforced. Then set the
-   `HEADSCALE_OIDC_*` fields and run `nixlxc rotate headscale`. The issuer is
-   `https://<authentik's domain>/application/o/headscale/`, with the slash at the end.
-8. **Try one spare device** before your own: `tailscale up --login-server=<Headscale URL>`.
+7. **Connect Headscale**, in this order:
+   1. Run `nixlxc update headscale`. From then on the group is enforced, and the server no
+      longer makes its own `klein` once a login provider is set.
+   2. Set the three `HEADSCALE_OIDC_*` fields. The issuer is
+      `https://<authentik's domain>/application/o/headscale/`, with the slash at the end.
+   3. Run `nixlxc rotate headscale`.
+8. **Rename the old `klein`** before anyone logs in. In the `headscale` container, as root:
+
+   ```sh
+   headscale users rename --name klein --new-name klein-old
+   ```
+
+   Until the next step is done, nobody is an admin on the tailnet.
+9. **Log in with one spare device** as the Authentik user `klein`:
+   `tailscale up --login-server=<Headscale URL>`. Then check in the container:
+
+   ```sh
+   headscale users list            # exactly one klein, next to klein-old
+   systemctl restart headscale     # proves that it still starts
+   systemctl is-active headscale   # "active"
+   ```
+
+   If there are two, see [Who can reach what](#who-can-reach-what-the-access-policy).
+10. **Move your other devices**: log each one out (`tailscale logout`) and in again as in step 9.
+    Until then they belong to `klein-old`: not an admin, and cut off from your devices that have
+    already moved. If `headscale nodes list` still shows a device's old entry, remove it with
+    `headscale nodes delete --identifier <ID>`.
 
 **What to know.**
 
-- Devices that already joined stay, under their old Headscale user. Authentik makes a new
-  user; a device moves to it when it logs out and in again.
+- Someone new who joins reaches the servers on port 80, 443 and the apps' own ports, and their
+  own other devices. They don't reach SSH or other people's devices. See the
+  [access policy](#who-can-reach-what-the-access-policy).
+- Authentik itself isn't on the tailnet, so the access policy doesn't concern it. It is reached
+  through Pangolin.
 - Taking someone out of `tailnet` stops new logins only. Remove their devices in Headscale too.
-- Without an access policy, everyone who joins reaches every device. Add one before you
-  let others in.
 - If Authentik is down, joined devices keep working. Headscale looks for it only when it
   starts, for two minutes. If it gave up (`journalctl -u headscale`), restart it.
 - The container can't open connections to private addresses on the local network, except

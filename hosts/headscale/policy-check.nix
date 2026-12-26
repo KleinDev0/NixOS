@@ -93,9 +93,15 @@ runCommand "headscale-policy-check"
       sleep 1
     done
 
-    # The unit that adds the admin, twice: the second time it must do nothing.
-    ${config.systemd.services.headscale-admin-user.serviceConfig.ExecStart}
-    ${config.systemd.services.headscale-admin-user.serviceConfig.ExecStart} | grep "already exists"
+    adminUser=${config.systemd.services.headscale-admin-user.serviceConfig.ExecStart}
+
+    # With a login provider, the unit must leave the admin to it.
+    HEADSCALE_OIDC_ISSUER=https://login.example.com/ $adminUser | grep "login provider"
+    headscale users list -o json | jq -e 'length == 0'
+
+    # Without one it adds the admin. The second time it must do nothing.
+    HEADSCALE_OIDC_ISSUER=none HEADSCALE_OIDC_CLIENT_ID=none HEADSCALE_OIDC_CLIENT_SECRET=none $adminUser
+    $adminUser | grep "already exists"
     headscale users create guest
 
     # nixlxc makes a server's key like this, without a user.

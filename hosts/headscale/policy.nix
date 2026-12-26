@@ -61,9 +61,11 @@ in
   };
 
   # The policy may name a user that doesn't exist yet: Headscale starts anyway
-  # and the group is empty until then. This only ever adds the user.
+  # and the group is empty until then. This only ever adds the user, and only
+  # without a login provider: a first login there always makes a new user, and with
+  # two of the same name Headscale refuses to start (docs/deploy.md).
   systemd.services.headscale-admin-user = {
-    description = "Create the Headscale user ${admin} if it is missing";
+    description = "Create the Headscale user ${admin} if it is missing and there is no login provider";
     wantedBy = [ "multi-user.target" ];
     wants = [ "headscale.service" ];
     after = [ "headscale.service" ];
@@ -72,6 +74,13 @@ in
       pkgs.jq
     ];
     script = ''
+      # "none" means not set up yet, as in default.nix.
+      if [[ "''${HEADSCALE_OIDC_ISSUER:-none}" != none ]]; then
+        echo "${admin} comes from the login provider"
+        exit
+      fi
+      unset HEADSCALE_OIDC_ISSUER HEADSCALE_OIDC_CLIENT_ID HEADSCALE_OIDC_CLIENT_SECRET
+
       # Headscale counts as started before it answers.
       for ((i = 0; i < 40; i++)); do
         if users=$(headscale users list --name ${admin} -o json); then
@@ -90,6 +99,7 @@ in
     serviceConfig = {
       Type = "oneshot";
       RemainAfterExit = true;
+      EnvironmentFile = "${config.site.secretsDir}/headscale.env";
       User = config.services.headscale.user;
       Group = config.services.headscale.group;
     };

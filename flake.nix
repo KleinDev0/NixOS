@@ -83,8 +83,8 @@
       # One entry per container. The attribute name is the hostname passed to
       # `nixlxc deploy` and must match hosts/<name>/ and secrets/<name>/.
       hosts = {
-        ca = { };
         authentik = { };
+        ca = { };
         headscale = { };
         immich = { };
         music = { };

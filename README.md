@@ -5,8 +5,8 @@ Each container runs one service, and everything lives in this flake.
 
 | Host        | Service                       | Pinned (manual update)  | Reachable via                |
 |-------------|-------------------------------|-------------------------|------------------------------|
-| `ca`        | step-ca (internal CA)         | none                    | Its own network only         |
 | `authentik` | Authentik + Pangolin Newt     | authentik, fosrl-newt   | Public, through Pangolin only |
+| `ca`        | step-ca (internal CA)         | none                    | Its own network only         |
 | `headscale` | Headscale + Pangolin Newt     | headscale, fosrl-newt   | Public, through Pangolin only |
 | `immich`    | Immich (+ machine learning)   | immich                  | Tailnet, port 2283 and HTTPS |
 | `music`     | Navidrome                     | navidrome               | Tailnet, port 4533 and HTTPS |
