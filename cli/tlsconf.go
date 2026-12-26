@@ -40,6 +40,8 @@ type tlsSettings struct {
 	MTU          int               `json:"mtu"`
 	PrefixLength int               `json:"prefixLength"`
 	Addresses    map[string]string `json:"addresses"` // host -> its address there
+	// Clients: hosts that are there only to reach Gitea, without a certificate.
+	Clients map[string]string `json:"clients,omitempty"`
 }
 
 var (
@@ -74,12 +76,17 @@ func parseTLSSettings(data []byte) (*tlsSettings, error) {
 	case s.Addresses[caHost] == "":
 		return bad("addresses has none for %q", caHost)
 	}
+	for h := range s.Clients {
+		if s.Addresses[h] != "" {
+			return bad("%s is in both addresses and clients", printable(h))
+		}
+	}
 	var network netip.Prefix
 	seen := map[netip.Addr]string{}
 	for _, h := range s.hosts() {
-		a, err := netip.ParseAddr(s.Addresses[h])
+		a, err := netip.ParseAddr(s.address(h))
 		if err != nil || !a.Is4() || !a.IsPrivate() {
-			return bad("%s: %q is not a private IPv4 address", h, printable(s.Addresses[h]))
+			return bad("%s: %q is not a private IPv4 address", h, printable(s.address(h)))
 		}
 		if o := seen[a]; o != "" {
 			return bad("%s and %s have the same address", o, h)
@@ -95,24 +102,36 @@ func parseTLSSettings(data []byte) (*tlsSettings, error) {
 	return &s, nil
 }
 
+// address: the host's address on the certificate network, or "".
+func (s *tlsSettings) address(host string) string {
+	if a := s.Addresses[host]; a != "" {
+		return a
+	}
+	return s.Clients[host]
+}
+
 // hosts: every host on the certificate network, sorted.
 func (s *tlsSettings) hosts() []string {
-	var out []string
-	for h := range s.Addresses {
+	out := s.serviceHosts()
+	for h := range s.Clients {
 		out = append(out, h)
+	}
+	if s.Addresses[caHost] != "" {
+		out = append(out, caHost)
 	}
 	sort.Strings(out)
 	return out
 }
 
-// serviceHosts: the same without the CA.
+// serviceHosts: the ones that get a certificate, sorted.
 func (s *tlsSettings) serviceHosts() []string {
 	var out []string
-	for _, h := range s.hosts() {
+	for h := range s.Addresses {
 		if h != caHost {
 			out = append(out, h)
 		}
 	}
+	sort.Strings(out)
 	return out
 }
 
@@ -139,7 +158,7 @@ func (r *Repo) serviceName(s *tlsSettings, host string) (string, error) {
 	return tailnetName(host, c) + "." + s.Domain, nil
 }
 
-// certNIC: the second network card of a service host, as pct wants it, or
+// certNIC: the second network card of the other hosts there, as pct wants it, or
 // "" when the host has none (or not yet). The CA's only card is its first.
 func (r *Repo) certNIC(host string) (string, error) {
 	s, err := r.tlsSettings()
@@ -149,7 +168,7 @@ func (r *Repo) certNIC(host string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if host == caHost || s.Addresses[host] == "" || !r.tlsReady() {
+	if host == caHost || s.address(host) == "" || !r.tlsReady() {
 		return "", nil
 	}
 	return fmt.Sprintf("name=eth1,bridge=%s,ip=manual,mtu=%d", s.Bridge, s.MTU), nil

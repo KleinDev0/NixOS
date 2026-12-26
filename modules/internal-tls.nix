@@ -14,6 +14,11 @@
 # Caddy asks the CA for certificates over it, and the CA connects back to port
 # 443 to check the name (TLS-ALPN-01). Both sides find each other through
 # /etc/hosts, so whoever controls the tailnet's DNS can't redirect the check.
+#
+# Gitea can be reached over the same network, so that every host gets this repo
+# from there without needing the tailnet (modules/auto-upgrade.nix). "clients" in
+# settings.json are on it for that only: they have no certificate. The other
+# services accept nothing there but the CA's check.
 { config, lib, ... }:
 let
   inherit (lib) mkOption types;
@@ -27,11 +32,12 @@ let
   caHost = "ca";
   caName = "${caHost}.${settings.domain}";
   isCA = hostName == caHost;
-  address = settings.addresses.${hostName} or null;
+  giteaHost = "gitea";
+  address = settings.addresses.${hostName} or settings.clients.${hostName} or null;
   fqdn = host: "${conf.tailnetName host}.${settings.domain}";
   serviceHosts = builtins.removeAttrs settings.addresses [ caHost ];
 
-  # The CA's only network card is on the certificate network; service hosts
+  # The CA's only network card is on the certificate network; the other hosts
   # have it as their second one.
   interface = if isCA then "eth0" else "eth1";
   port = config.site.https.port;
@@ -47,23 +53,31 @@ in
       type = types.raw;
       readOnly = true;
       internal = true;
-      description = "The internal CA's settings, for hosts/ca.";
+      description = "The internal CA's settings, for hosts/ca, hosts/gitea and modules/auto-upgrade.nix.";
     };
   };
 
   config = lib.mkMerge [
     {
       site.internalTls = {
-        inherit ready caName rootCert;
+        inherit
+          ready
+          caName
+          rootCert
+          isCA
+          ;
         inherit (settings) domain;
         address = settings.addresses.${caHost};
         intermediateCert = ../certs/intermediate.pem;
+        connected = address != null; # this host is on the certificate network
+        giteaName = fqdn giteaHost;
+        giteaAddress = settings.addresses.${giteaHost};
       };
 
       assertions = [
         {
-          assertion = port == null || address != null;
-          message = "${hostName} sets site.https.port but has no address in certs/settings.json.";
+          assertion = port == null || settings.addresses ? ${hostName};
+          message = "${hostName} sets site.https.port but is not under addresses in certs/settings.json.";
         }
       ];
     }
@@ -85,7 +99,9 @@ in
           RequiredForOnline = if isCA then "degraded" else "no";
         };
       };
-      networking.firewall.interfaces.${interface}.allowedTCPPorts = [ 443 ];
+      networking.firewall.interfaces.${interface}.allowedTCPPorts = lib.optional (
+        isCA || hostName == giteaHost
+      ) 443;
       networking.hosts =
         if isCA then
           lib.mapAttrs' (host: addr: lib.nameValuePair addr [ (fqdn host) ]) serviceHosts
@@ -112,6 +128,10 @@ in
         '';
       };
       networking.firewall.interfaces.tailscale0.allowedTCPPorts = [ 443 ];
+      # The CA's check of the name.
+      networking.firewall.extraCommands = lib.mkIf (hostName != giteaHost) ''
+        iptables -w -A nixos-fw -i ${interface} -s ${settings.addresses.${caHost}} -p tcp --dport 443 -j nixos-fw-accept
+      '';
     })
   ];
 }

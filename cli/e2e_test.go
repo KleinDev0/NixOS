@@ -298,8 +298,17 @@ func setupEnv(t *testing.T) *env {
 	// Fixture repo: the real hosts/ and secrets/, committed and pushed to a
 	// local bare "origin".
 	os.MkdirAll(e.repo, 0o755)
-	for _, p := range []string{"flake.nix", "hosts", "secrets"} {
+	for _, p := range []string{"flake.nix", "hosts", "secrets", repoSourceFile} {
 		run(t, ".", "cp", "-r", filepath.Join("..", p), e.repo)
+	}
+	// Always the same hosts, so that adding one to the repo changes no test.
+	for _, d := range []string{"hosts", "secrets"} {
+		ents, _ := os.ReadDir(filepath.Join(e.repo, d))
+		for _, x := range ents {
+			if !contains([]string{"ca", "headscale", "immich", "music", templateHost, commonTarget}, x.Name()) {
+				os.RemoveAll(filepath.Join(e.repo, d, x.Name()))
+			}
+		}
 	}
 	// The fixture NAS has two datasets; headscale's nightly copy is a third.
 	hc := filepath.Join(e.repo, "hosts", "headscale", "container.conf")

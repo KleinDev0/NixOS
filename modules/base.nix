@@ -16,6 +16,7 @@ in
 
   # Package sets for the pinned "primary" packages (see flake.nix).
   site.pinnedPkgs = {
+    gitea = inputs.nixpkgs-gitea.legacyPackages.${system};
     headscale = inputs.nixpkgs-headscale.legacyPackages.${system};
     newt = inputs.nixpkgs-newt.legacyPackages.${system};
     immich = inputs.nixpkgs-immich.legacyPackages.${system};

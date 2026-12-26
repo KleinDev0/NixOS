@@ -566,6 +566,22 @@ func inContainer(c ct, id, inner string) int {
 		b, _ := os.ReadFile(ctfs(id, "/etc/nixlxc/host.json"))
 		fmt.Printf("%s\ntcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:((\"sshd\",pid=3,fd=6))\ntcp LISTEN 0 128 *:4533 *:* users:((\"navidrome\",pid=4,fd=6))\n--units\n3\tsshd.service\tSSH Daemon\n4\tnavidrome.service\tNavidrome Media Server\n", b)
 	case inner == "hostname -F /etc/hostname":
+	case inner == "cat /etc/nixlxc/host.json", strings.HasPrefix(inner, "systemctl is-active --quiet gitea gitea-setup && cat "):
+		// host.json, or Gitea's SSH host key: whatever the test put there.
+		b, err := os.ReadFile(ctfs(id, inner[strings.LastIndex(inner, " ")+1:]))
+		if err != nil {
+			return 1
+		}
+		os.Stdout.Write(b)
+	case inner == "nixlxc-fetch-repo --check":
+		b, err := os.ReadFile(ctfs(id, "/reaches-gitea"))
+		if err != nil {
+			return die("nixlxc-fetch-repo: command not found")
+		}
+		os.Stdout.Write(b)
+		if !strings.Contains(string(b), "yes") {
+			return 1
+		}
 	case strings.HasPrefix(inner, "curl -fsS --max-time 15 "):
 		key := "mkey:here"
 		if !strings.Contains(inner, "http://127.0.0.1:8080/key?v=138") && os.Getenv("STUB_OTHER_HEADSCALE") == "1" {
@@ -846,7 +862,7 @@ func webLogin(sess string) int {
 
 func git(args []string) int {
 	for _, a := range args {
-		if a == "ls-remote" {
+		if a == "ls-remote" && strings.Contains(strings.Join(args, " "), "https://github.com/") {
 			if os.Getenv("STUB_PUBLIC") == "1" {
 				return 0
 			}

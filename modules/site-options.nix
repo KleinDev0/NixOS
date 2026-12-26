@@ -10,11 +10,6 @@ in
       description = "Name of the admin login user (SSH, sudo).";
     };
 
-    flakeUrl = mkOption {
-      type = types.nullOr types.str;
-      description = "Flake URI that hosts auto-upgrade from (null disables auto-upgrade).";
-    };
-
     timeZone = mkOption {
       type = types.str;
       default = "UTC";

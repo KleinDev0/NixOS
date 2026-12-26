@@ -6,9 +6,9 @@ operated) and SECRETS.md (where secrets live).
 
 ## Rules
 
-- **Pushing to `main` is deploying.** Every host rebuilds itself from GitHub's `main` each night
-  (03:30 UTC, up to 45 minutes later). Never push, or merge to `main`, without the user's yes.
-- **The repo is public.** No secrets, domains, email addresses, LAN addresses or Proxmox node
+- **Pushing to `main` is deploying.** Every host rebuilds itself from `main` each night (03:30 UTC, up
+  to 45 minutes later), on GitHub or on our Gitea: `repo.json` says which. Never push, or merge to `main`, without the user's yes.
+- **The repo is public**, until the user has closed it on GitHub. Its history stays public. No secrets, domains, email addresses, LAN addresses or Proxmox node
   names in code, tests, docs or commits. Exceptions: the test domain `c2`, the invented
   certificate network `10.50.0.0/24`, and the admin's user name `klein`.
 - **nixlxc makes the changes, not Claude.** Build the ability into nixlxc; the user runs it. Don't
@@ -46,6 +46,12 @@ nix flake check
 - **`ca` is offline**: only on the certificate network (a Proxmox SDN network without a gateway), no
   tailnet, no SSH. nixlxc builds it on the dev box and copies it in (`OFFLINE=yes`). It gets updates
   only when the user updates it.
+- **Our own Gitea (`hosts/gitea`) instead of GitHub**: what the lab looks like is nobody's business,
+  and a leaked secret stays inside. `nixlxc git` moves the repo; the user runs it.
+- **Hosts reach Gitea by its tailnet name first, then by its certificate network address**, always
+  with our own CA checked for that name. Every host needs an address in `certs/settings.json`.
+  The other services accept only the CA there, so a public host such as `headscale` gains nothing.
+- **Anyone inside can read the repo on Gitea without a login**, so that no host needs a credential.
 - **HTTP stays next to HTTPS**, for devices that don't accept the root. So no redirect to HTTPS and
   no HSTS, and port 80 keeps leading to the app (`WEB_PORT`).
 - **Certificates last 90 days**, not less: there is no alerting and no remote access to Proxmox yet.
@@ -56,6 +62,7 @@ nix flake check
 
 ## Traps
 
+- A host that can't reach Gitea keeps building from its last copy, without failing. `nixlxc git` names it.
 - Tailscale lets tailnet traffic in ahead of a container's firewall. Only a Headscale policy limits it.
 - `tailscale up --ssh` answers port 22 on the tailnet itself and, without an `ssh` policy section,
   refuses everyone. OpenSSH then only works over the LAN.

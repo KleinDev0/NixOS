@@ -29,20 +29,29 @@ type rebuildSource struct {
 	mode      string // "github" or "local"
 	flakeBase string
 	rev       string // the commit, or the snapshot of the checkout, to build
-	why       string // local: why it isn't built from GitHub
+	why       string // local: why it is
 	// unpushed: files the container's system is built from that differ from
-	// the default branch on GitHub.
+	// the default branch at place (GitHub or Gitea), where the nightly upgrade
+	// gets them.
 	unpushed []string
+	place    string
 }
 
 // decideRebuildSource: a clean checkout whose commit is on the public repo is
 // built from github:<owner>/<repo>/<commit>. Anything else is built from the
 // checkout as it is on disk: a snapshot of it is streamed into the container.
+// With Gitea that is always so: a new container can't reach it yet, and Gitea
+// itself has to be repairable from here.
 func decideRebuildSource(ctx context.Context, r *Repo, hosts []string) (rebuildSource, error) {
 	src := rebuildSource{mode: "local", flakeBase: "path:/root/nixos-configs"}
 	if err := requireCmds("git"); err != nil {
 		return src, err
 	}
+	from, err := r.source()
+	if err != nil {
+		return src, err
+	}
+	src.place = from.place()
 	git := func(args ...string) (string, error) {
 		var out bytes.Buffer
 		// git never asks: no terminal prompt for credentials.
@@ -71,15 +80,16 @@ func decideRebuildSource(ctx context.Context, r *Repo, hosts []string) (rebuildS
 			return src, fmt.Errorf("git could not take a snapshot of %s. Is a merge unfinished there?", r.Root)
 		}
 		src.rev, src.why = snap, "it has changes that are not committed"
+	} else if src.rev = head; from.Source == sourceGitea {
+		src.why = "that also works when Gitea doesn't"
 	} else {
-		src.rev = head
 		// Anonymous probe: succeeds only if the repo is public. No credentials.
-		_, err := git("-c", "credential.helper=", "ls-remote", "--exit-code", "https://github.com/"+githubRepo+".git", "HEAD")
+		_, err := git("-c", "credential.helper=", "ls-remote", "--exit-code", "https://github.com/"+from.GitHub+".git", "HEAD")
 		if err == nil {
 			_, _ = git("fetch", "--quiet", "origin")
 			on, _ := git("branch", "-r", "--contains", head)
 			if on != "" {
-				src.mode, src.flakeBase = "github", "github:"+githubRepo+"/"+head
+				src.mode, src.flakeBase = "github", "github:"+from.GitHub+"/"+head
 			} else {
 				src.why = "its commit is not on GitHub"
 			}
@@ -90,7 +100,13 @@ func decideRebuildSource(ctx context.Context, r *Repo, hosts []string) (rebuildS
 			return src, errCancelled
 		}
 	}
-	args := []string{"diff", "--name-only", "origin/HEAD", src.rev, "--", "flake.nix", "flake.lock", "site.nix", "modules", "certs"}
+	if from.Source == sourceGitea {
+		r.fetchOrigin(ctx)
+		if ctx != nil && ctx.Err() != nil {
+			return src, errCancelled
+		}
+	}
+	args := []string{"diff", "--name-only", "origin/HEAD", src.rev, "--", "flake.nix", "flake.lock", "site.nix", repoSourceFile, "modules", "certs"}
 	for _, h := range hosts {
 		args = append(args, "hosts/"+h)
 	}
@@ -546,7 +562,7 @@ func unpushedWarning(src rebuildSource) string {
 	if len(src.unpushed) == 0 {
 		return ""
 	}
-	return fmt.Sprintf("Not the same on GitHub: %s. The nightly upgrade undoes these changes until you push them to the default branch.", strings.Join(src.unpushed, ", "))
+	return fmt.Sprintf("Not the same on %s: %s. The nightly upgrade undoes these changes until you push them to the default branch.", src.place, strings.Join(src.unpushed, ", "))
 }
 
 // rebuildSteps: how the container gets its configuration.
